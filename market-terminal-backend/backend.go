@@ -25,6 +25,8 @@
 //   GET /api/yfin/economic-calendar[?week=]      ECO
 //   GET /api/v2/statements?symbol&type&period&limit   EARN
 //   GET /api/v2/news?tickers&q&exclude&categories&sources&limit   NEWS
+//       (with q: live headlines + `news search` over the archive in
+//        newsDir())
 //   GET /api/yfin/news                           context headline list
 //
 // Extra routes (list commands answer {items, count, provenance}, single
@@ -51,6 +53,11 @@
 //       S&P 500 membership (`ref sp500`: iShares IVV holdings, Wikipedia fallback),
 //       cached under edgarDir() / yahooDir() / ivvDir()
 //   GET /api/v2/universe/status                  coverage / progress of the above
+//   GET /api/v2/heatmap-archive[?t=UNIX&index=sp500]   heatmap time slider: frame
+//       list + status, or one archived frame (hourly snapshots of every
+//       universe ticker during market hours, kept 14 days; day closes for a
+//       year; week closes after that; backfilled from daily charts), stored
+//       under heatmapDir()
 //
 // Yahoo pacing: all yahoo collectors share -yahoo-pace-file; interactive
 // requests are -yahoo-min-gap (500ms) apart, background profile fetches
@@ -192,6 +199,13 @@ func defaultYahooPaceFile() string {
   return filepath.Join(common.EnsureDir(filepath.Join(common.StateDir(appName), "yahoo")), ".pace")
 }
 
+// News archive (data dir: collected history): day files (YYYY-MM-DD.jsonl)
+// appended by every news feed run and grepped by `news search`. Handed to the
+// collector as QUBE_NEWS_ARCHIVE.
+func newsDir() string {
+  return common.EnsureDir(filepath.Join(common.DataDir(appName), "news"))
+}
+
 // S&P 500 membership (`ref sp500`: IVV holdings, Wikipedia fallback).
 func ivvDir() string {
   return common.EnsureDir(filepath.Join(common.CacheDir(appName), "ivv"))
@@ -200,6 +214,16 @@ func ivvDir() string {
 // Current S&P 500 member list, refreshed by universe.sp500Loop.
 func sp500ListFile() string {
   return filepath.Join(ivvDir(), "sp500.json")
+}
+
+// Heatmap archive (hmArchive, data dir: snapshots can't be taken again):
+// hourly/, day/, week/ frame files and the backfill state.
+func heatmapDir() string {
+  return common.EnsureDir(filepath.Join(common.DataDir(appName), "heatmap"))
+}
+
+func heatmapSubDir(n string) string {
+  return common.EnsureDir(filepath.Join(heatmapDir(), n))
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +262,12 @@ type config struct {
   // S&P 500 member list (`ref sp500`), cached in ivvDir().
   sp500Auto   bool
   sp500MaxAge time.Duration
+
+  // Heatmap archive (heatmapDir()), see hmArchive.
+  archiveAuto          bool          // hourly snapshots during market hours
+  archiveGap           time.Duration // gap between the snapshot's quote-batch requests
+  archiveBackfill      bool          // fill the past from daily charts once per ticker
+  archiveBackfillRange string        // chart range of the backfill
 }
 
 // sp500MaxAgeFloor: never ask the sources more than once an hour.
@@ -294,6 +324,10 @@ func main() {
   flag.IntVar(&cfg.enrichChunk, "enrich-chunk", 20, "symbols per background profile collector run")
   flag.BoolVar(&cfg.sp500Auto, "sp500-auto", true, "keep the S&P 500 member list current with `ref sp500` (iShares IVV holdings, Wikipedia fallback)")
   flag.DurationVar(&cfg.sp500MaxAge, "sp500-max-age", 24*time.Hour, "refresh the S&P 500 member list when it is older than this (min 1h)")
+  flag.BoolVar(&cfg.archiveAuto, "heatmap-archive", true, "snapshot the quotes of every universe ticker hourly during market hours (10:00-15:00 ET and the close) for the heatmap time slider")
+  flag.DurationVar(&cfg.archiveGap, "heatmap-archive-gap", time.Second, "gap between the archive snapshot's quote-batch requests (100 symbols each; never below -yahoo-min-gap)")
+  flag.BoolVar(&cfg.archiveBackfill, "heatmap-archive-backfill", true, "fill the heatmap archive from Yahoo daily charts once per ticker (daily closes of the last 90 days, weekly closes before)")
+  flag.StringVar(&cfg.archiveBackfillRange, "heatmap-archive-backfill-range", hmBackfillRangeDefault, "chart range of the archive backfill: 1y 2y 5y 10y max")
   verbose := flag.Bool("v", false, "debug logging")
   flag.Parse()
   if cfg.maxProcs < 1 {
@@ -320,6 +354,12 @@ func main() {
   if cfg.sp500MaxAge < sp500MaxAgeFloor {
     cfg.sp500MaxAge = sp500MaxAgeFloor
   }
+  if cfg.archiveGap < cfg.yahooMinGap {
+    cfg.archiveGap = cfg.yahooMinGap
+  }
+  if !hmBackfillRanges[cfg.archiveBackfillRange] {
+    cfg.archiveBackfillRange = hmBackfillRangeDefault
+  }
 
   level := slog.LevelInfo
   if *verbose {
@@ -342,6 +382,7 @@ func main() {
   srv.RegisterOnShutdown(func() { s.closeOnce.Do(func() { close(s.closing) }) })
   go s.janitor(ctx)
   go s.uni.start(ctx)
+  go s.arc.start(ctx)
 
   done := make(chan struct{})
   go func() {
@@ -670,6 +711,11 @@ func (r *runner) collectorEnv(name string, extra []string) []string {
     env = append(os.Environ(),
       "QUBE_YAHOO_MIN_GAP="+r.cfg.yahooMinGap.String(),
       "QUBE_YAHOO_PACE_FILE="+r.cfg.yahooPaceFile)
+  case "news":
+    // feed/breaking archive into, and search greps, the managed data dir.
+    if os.Getenv("QUBE_NEWS_ARCHIVE") == "" {
+      env = append(os.Environ(), "QUBE_NEWS_ARCHIVE="+newsDir())
+    }
   }
   if len(extra) > 0 {
     if env == nil {
@@ -895,6 +941,7 @@ type server struct {
   closing   chan struct{}
   closeOnce sync.Once
   uni       *universe
+  arc       *hmArchive
 }
 
 func newServer(cfg config, log *slog.Logger) *server {
@@ -909,6 +956,7 @@ func newServer(cfg config, log *slog.Logger) *server {
   }
   s.hub = newHub(cfg, log)
   s.uni = newUniverse(cfg, log, s.run)
+  s.arc = newHmArchive(cfg, log, s.run, s.uni)
   expvar.Publish("streams", expvar.Func(func() any { return s.hub.snapshot() }))
   expvar.Publish("clients", expvar.Func(func() any { return s.clients.Load() }))
   return s
@@ -2269,6 +2317,9 @@ func (s *server) newsBody(q url.Values) (int, any) {
     return http.StatusBadGateway, tagColl(map[string]any{"error": err.Error(), "items": []any{}, "total": 0, "quality": qUnavailable}, collectorOf(err))
   }
   f := newsFilterFrom(q)
+  if f.keyword != "" {
+    all = mergeArticles(all, s.newsArchive(f.keyword, q))
+  }
   items := make([]*article, 0, limit)
   total := 0
   for _, a := range all {
@@ -2281,6 +2332,71 @@ func (s *server) newsBody(q url.Values) (int, any) {
     }
   }
   return http.StatusOK, map[string]any{"items": items, "total": total, "provenance": tsProv(prov, "")}
+}
+
+const (
+  newsSearchTTL    = 30 * time.Second
+  newsSearchMax    = 200 // archive hits requested per keyword search
+  newsKeywordMaxCh = 200 // longer keywords are cut before reaching the collector
+)
+
+// newsArchive asks the news collector to grep its on-disk archive
+// (newsDir) for kw; tickers/sources are narrowed there
+// too, the remaining filters run in newsBody. A search with no hits prints no
+// records, which cached() reports as an error, so any failure just means
+// "nothing beyond the live snapshot".
+func (s *server) newsArchive(kw string, q url.Values) []*article {
+  if r := []rune(kw); len(r) > newsKeywordMaxCh {
+    kw = string(r[:newsKeywordMaxCh])
+  }
+  args := []string{"search", "-limit", strconv.Itoa(newsSearchMax)}
+  if v := strings.TrimSpace(q.Get("tickers")); v != "" {
+    args = append(args, "-tickers", v)
+  }
+  if v := strings.TrimSpace(q.Get("sources")); v != "" {
+    args = append(args, "-sources", v)
+  }
+  args = append(args, "--", kw) // one phrase, like the snapshot filter; "--" so "-x" is not a flag
+  envs, err := s.cached(newsSearchTTL, "news", args...)
+  if err != nil {
+    s.log.Debug("news archive search", "q", kw, "err", err)
+    return nil
+  }
+  var out []*article
+  for _, e := range envs {
+    if e.Provenance.Endpoint != "search" || !e.ok() {
+      continue
+    }
+    a := &article{}
+    if json.Unmarshal(e.Data, a) != nil {
+      continue
+    }
+    a.published, _ = time.Parse(time.RFC3339, a.PublishedAt)
+    out = append(out, a)
+  }
+  return out
+}
+
+// mergeArticles returns live plus archived articles not already in live
+// (by id), newest first. live is not modified.
+func mergeArticles(live, archived []*article) []*article {
+  if len(archived) == 0 {
+    return live
+  }
+  seen := make(map[string]bool, len(live))
+  out := make([]*article, 0, len(live)+len(archived))
+  for _, a := range live {
+    seen[a.ID] = true
+    out = append(out, a)
+  }
+  for _, a := range archived {
+    if !seen[a.ID] {
+      seen[a.ID] = true
+      out = append(out, a)
+    }
+  }
+  sort.SliceStable(out, func(i, j int) bool { return out[i].published.After(out[j].published) })
+  return out
 }
 
 // yfinNewsBody: GET /api/yfin/news (legacy {title, link, pubDate, source} list)
@@ -3970,6 +4086,1157 @@ func (s *server) handleUniverse(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
+// Heatmap archive: what the heatmap looked like in the past.
+//
+// Every universe ticker (S&P 500 first, then all SEC tickers) is snapshotted
+// with `yahoo quote-batch` (100 symbols per request, -heatmap-archive-gap
+// apart) on weekdays at 10:00 .. 15:00 ET and at 16:05 ET (the close). A
+// probe quote (SPY) skips market holidays; a close missed while the server
+// was down is caught up before the next session (outside the session the
+// regular-market fields still hold that close). Only quotes whose last trade
+// falls on the session day are kept.
+//
+// Files under heatmapDir() (written via CreateTemp +
+// Rename), one frame = {t, kind, q: {SYM: [price, changePercent, marketCap]}}:
+//   hourly/YYYY-MM-DD.json  every snapshot of that day ("hour" and "close"
+//                           frames), kept hmHourlyKeepDays
+//   day/YYYY-MM-DD.json     day close ("day" frame), kept hmDailyKeepDays
+//   week/YYYY-MM-DD.json    week close, file named after the week's Friday;
+//                           changePercent is the change over the week
+//   backfill.json           tickers already backfilled
+// Compaction (after every close and at start): hourly files past 14 days are
+// dropped (their close is in day/), day files past a year are folded into
+// week files (daily changes compounded).
+//
+// Backfill: once per ticker (new tickers later), `yahoo chart -range 2y
+// -interval 1d` at the background gap fills day/ for the last 90 days and
+// week/ before that; snapshot values always win over backfilled ones.
+// ---------------------------------------------------------------------------
+
+const (
+  hmHourlyKeepDays       = 14
+  hmDailyKeepDays        = 365
+  hmBackfillDailyDays    = 90
+  hmBackfillRangeDefault = "2y"
+  hmSessionOpenMin       = 9*60 + 30 // 09:30 ET
+  hmSessionCloseMin      = 16 * 60   // 16:00 ET: time stamp of close frames
+  hmCloseSnapMin         = 16*60 + 5 // 16:05 ET: close snapshot
+  hmSlotLate             = 30 * time.Minute // later than this (sleep, suspend): skip the hour slot
+  hmSnapChunk            = 1000      // symbols per quote-batch collector run
+  hmBackfillChunk        = 50        // symbols per chart collector run
+  hmBackfillFlush        = 250       // symbols per backfill batch (files merged once per batch)
+  hmProbeSymbol          = "SPY"
+  hmRunSlack             = 10 * time.Minute
+  hmUniverseWait         = time.Minute
+  hmErrorWait            = 5 * time.Minute
+  hmBackfillIdle         = time.Hour
+  hmBackfillRetry        = 24 * time.Hour
+  hmSleepChunk           = time.Minute // wall-clock re-check while sleeping (laptop suspend)
+  hmFileCacheMax         = 4
+  hmPriceScale           = 1e4
+  hmPctScale             = 1e3
+  hmCapScale             = 1
+  hmNumLimit             = 1e15
+  hmQuotesPerRequest     = 100
+  hmKindHour             = "hour"
+  hmKindClose            = "close"
+  hmKindDay              = "day"
+  hmKindWeek             = "week"
+  hmDirHourly            = "hourly"
+  hmDirDay               = "day"
+  hmDirWeek              = "week"
+  hmBackfillStateName    = "backfill.json"
+  hmMarketRegular        = "REGULAR"
+)
+
+// Hour snapshots (minute of the ET day), weekdays.
+var hmSlotMins = []int{10 * 60, 11 * 60, 12 * 60, 13 * 60, 14 * 60, 15 * 60}
+
+var hmBackfillRanges = map[string]bool{"1y": true, "2y": true, "5y": true, "10y": true, "max": true}
+
+// hmLoc is America/New_York; nil when the zone database is missing (then
+// hmFallbackZone applies the US DST rule).
+var hmLoc = func() *time.Location {
+  if l, err := time.LoadLocation("America/New_York"); err == nil {
+    return l
+  }
+  return nil
+}()
+
+// hmNthSunday: day of month of the n-th Sunday of month m in year y.
+func hmNthSunday(y int, m time.Month, n int) int {
+  wd := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).Weekday()
+  return 1 + (7-int(wd))%7 + 7*(n-1)
+}
+
+// hmFallbackZone: EST / EDT at utc (DST from the 2nd Sunday of March 2:00 to
+// the 1st Sunday of November 2:00 local time).
+func hmFallbackZone(utc time.Time) *time.Location {
+  y := utc.Year()
+  start := time.Date(y, time.March, hmNthSunday(y, time.March, 2), 7, 0, 0, 0, time.UTC)
+  end := time.Date(y, time.November, hmNthSunday(y, time.November, 1), 6, 0, 0, 0, time.UTC)
+  if !utc.Before(start) && utc.Before(end) {
+    return time.FixedZone("EDT", -4*3600)
+  }
+  return time.FixedZone("EST", -5*3600)
+}
+
+func hmET(t time.Time) time.Time {
+  if hmLoc != nil {
+    return t.In(hmLoc)
+  }
+  return t.In(hmFallbackZone(t.UTC()))
+}
+
+// hmAt: minute-of-day min (ET) on the calendar day of day (its Y/M/D).
+func hmAt(day time.Time, min int) time.Time {
+  y, m, d := day.Date()
+  if hmLoc != nil {
+    return time.Date(y, m, d, min/60, min%60, 0, 0, hmLoc)
+  }
+  guess := time.Date(y, m, d, min/60, min%60, 0, 0, time.FixedZone("EST", -5*3600))
+  return time.Date(y, m, d, min/60, min%60, 0, 0, hmFallbackZone(guess.UTC()))
+}
+
+// hmDay: the ET calendar day of t (YYYY-MM-DD).
+func hmDay(t time.Time) string { return hmET(t).Format(isoDay) }
+
+// hmParseDay: YYYY-MM-DD as UTC midnight (only its Y/M/D are used).
+func hmParseDay(s string) (time.Time, bool) {
+  t, err := time.Parse(isoDay, s)
+  return t, err == nil
+}
+
+func hmWeekday(t time.Time) bool {
+  wd := t.Weekday()
+  return wd != time.Saturday && wd != time.Sunday
+}
+
+// hmWeekFriday: the Friday of day's ISO week (Mon..Sun), YYYY-MM-DD.
+func hmWeekFriday(day string) string {
+  t, ok := hmParseDay(day)
+  if !ok {
+    return ""
+  }
+  wd := int(t.Weekday())
+  if wd == 0 {
+    wd = 7
+  }
+  return t.AddDate(0, 0, int(time.Friday)-wd).Format(isoDay)
+}
+
+// hmCloseUnix: the time stamp of day / week frames (16:00 ET of day).
+func hmCloseUnix(day string) int64 {
+  t, ok := hmParseDay(day)
+  if !ok {
+    return 0
+  }
+  return hmAt(t, hmSessionCloseMin).Unix()
+}
+
+func hmLabel(t int64, kind string) string {
+  e := hmET(time.Unix(t, 0))
+  switch kind {
+  case hmKindHour:
+    return e.Format("Mon 2006-01-02 15:04") + " ET"
+  case hmKindWeek:
+    return "week to " + e.Format("Mon 2006-01-02")
+  }
+  return e.Format("Mon 2006-01-02") + " close"
+}
+
+// hmVals: [price, changePercent] or [price, changePercent, marketCap];
+// null = unknown.
+type hmVals = []*float64
+type hmQ = map[string]hmVals
+
+// hmNum rounds v to 1/scale (no NaN / Inf: JSON cannot hold them).
+func hmNum(v *float64, scale float64) *float64 {
+  if v == nil {
+    return nil
+  }
+  x := *v
+  if x != x || x > hmNumLimit || x < -hmNumLimit {
+    return nil
+  }
+  y := x * scale
+  if y >= 0 {
+    y = float64(int64(y + 0.5))
+  } else {
+    y = float64(int64(y - 0.5))
+  }
+  r := y / scale
+  return &r
+}
+
+func hmMake(price, pct, mcap *float64) hmVals {
+  v := hmVals{hmNum(price, hmPriceScale), hmNum(pct, hmPctScale)}
+  if c := hmNum(mcap, hmCapScale); c != nil && *c > 0 {
+    v = append(v, c)
+  }
+  return v
+}
+
+func hmVal(v hmVals, i int) *float64 {
+  if i < len(v) {
+    return v[i]
+  }
+  return nil
+}
+
+type hmFrame struct {
+  T    int64  `json:"t"`
+  Kind string `json:"kind"`
+  Q    hmQ    `json:"q"`
+}
+
+type hmHourlyFile struct {
+  Date   string    `json:"date"`
+  Frames []hmFrame `json:"frames"`
+}
+
+// hmPointFile is a day or week file; Live: written from a snapshot (not only
+// backfilled).
+type hmPointFile struct {
+  Date string `json:"date"`
+  T    int64  `json:"t"`
+  Kind string `json:"kind"`
+  Live bool   `json:"live,omitempty"`
+  Q    hmQ    `json:"q"`
+}
+
+// hmRef is one entry of the frame list.
+type hmRef struct {
+  T     int64  `json:"t"`
+  Kind  string `json:"kind"`
+  Label string `json:"label"`
+  file  string
+}
+
+type hmCacheEnt struct {
+  fn     string
+  mod    time.Time
+  size   int64
+  frames []hmFrame
+}
+
+type hmBackfillState struct {
+  Range string            `json:"range"`
+  Done  map[string]string `json:"done"` // symbol -> day it was backfilled
+}
+
+type hmArchive struct {
+  cfg config
+  log *slog.Logger
+  run *runner
+  uni *universe
+
+  fileMu sync.Mutex // serializes read-modify-write of the archive files
+
+  mu        sync.Mutex
+  refs      []hmRef // oldest first; replaced, never mutated
+  cache     []hmCacheEnt
+  snapBusy  bool
+  snapPhase string
+  lastSnap  string
+  lastLabel string
+  lastCount int
+  snapErr   string
+  nextSlot  time.Time
+  bfDone    map[string]string
+  bfFailed  map[string]time.Time
+  bfActive  bool
+  bfPending int
+  bfPhase   string
+  bfErr     string
+}
+
+func newHmArchive(cfg config, log *slog.Logger, run *runner, uni *universe) *hmArchive {
+  return &hmArchive{cfg: cfg, log: log, run: run, uni: uni,
+    bfDone: map[string]string{}, bfFailed: map[string]time.Time{}}
+}
+
+func hmFile(sub, day string) string {
+  return filepath.Join(heatmapSubDir(sub), day+".json")
+}
+
+func hmBackfillFn() string {
+  return filepath.Join(heatmapDir(), hmBackfillStateName)
+}
+
+func hmPointIsLive(fn string) bool {
+  var f struct {
+    Live bool `json:"live"`
+  }
+  return uniReadJSON(fn, &f) == nil && f.Live
+}
+
+// start loads the frame list and the backfill state, then runs the snapshot
+// schedule (-heatmap-archive) and the backfill (-heatmap-archive-backfill).
+func (a *hmArchive) start(ctx context.Context) {
+  var st hmBackfillState
+  if err := uniReadJSON(hmBackfillFn(), &st); err == nil && st.Done != nil {
+    a.mu.Lock()
+    a.bfDone = st.Done
+    a.mu.Unlock()
+  }
+  a.compact()
+  a.rebuildIndex()
+  if a.cfg.archiveAuto {
+    go a.snapLoop(ctx)
+  }
+  if a.cfg.archiveBackfill {
+    go a.backfillLoop(ctx)
+  }
+}
+
+// rebuildIndex lists every frame: hourly files first, so their close frame
+// hides the day frame with the same time stamp.
+func (a *hmArchive) rebuildIndex() {
+  var refs []hmRef
+  have := map[int64]bool{}
+  hd := heatmapSubDir(hmDirHourly)
+  for _, n := range datedFiles(hd, "json") {
+    fn := filepath.Join(hd, n)
+    var f struct {
+      Frames []struct {
+        T    int64  `json:"t"`
+        Kind string `json:"kind"`
+      } `json:"frames"`
+    }
+    if uniReadJSON(fn, &f) != nil {
+      continue
+    }
+    for _, fr := range f.Frames {
+      if have[fr.T] {
+        continue
+      }
+      have[fr.T] = true
+      refs = append(refs, hmRef{T: fr.T, Kind: fr.Kind, Label: hmLabel(fr.T, fr.Kind), file: fn})
+    }
+  }
+  for _, sub := range []string{hmDirDay, hmDirWeek} {
+    kind := hmKindDay
+    if sub == hmDirWeek {
+      kind = hmKindWeek
+    }
+    d := heatmapSubDir(sub)
+    for _, n := range datedFiles(d, "json") {
+      t := hmCloseUnix(dayOf(n))
+      if t == 0 || have[t] {
+        continue
+      }
+      have[t] = true
+      refs = append(refs, hmRef{T: t, Kind: kind, Label: hmLabel(t, kind), file: filepath.Join(d, n)})
+    }
+  }
+  sort.Slice(refs, func(i, j int) bool { return refs[i].T < refs[j].T })
+  a.mu.Lock()
+  a.refs = refs
+  a.mu.Unlock()
+}
+
+// readFrames reads an hourly or point file (small cache keyed by mtime/size).
+func (a *hmArchive) readFrames(fn string) ([]hmFrame, error) {
+  st, err := os.Stat(fn)
+  if err != nil {
+    return nil, err
+  }
+  a.mu.Lock()
+  for _, c := range a.cache {
+    if c.fn == fn && c.mod.Equal(st.ModTime()) && c.size == st.Size() {
+      frames := c.frames
+      a.mu.Unlock()
+      return frames, nil
+    }
+  }
+  a.mu.Unlock()
+  var frames []hmFrame
+  if filepath.Base(filepath.Dir(fn)) == hmDirHourly {
+    var f hmHourlyFile
+    if err := uniReadJSON(fn, &f); err != nil {
+      return nil, err
+    }
+    frames = f.Frames
+  } else {
+    var f hmPointFile
+    if err := uniReadJSON(fn, &f); err != nil {
+      return nil, err
+    }
+    frames = []hmFrame{{T: f.T, Kind: f.Kind, Q: f.Q}}
+  }
+  a.mu.Lock()
+  a.cache = append(a.cache, hmCacheEnt{fn: fn, mod: st.ModTime(), size: st.Size(), frames: frames})
+  if len(a.cache) > hmFileCacheMax {
+    a.cache = a.cache[len(a.cache)-hmFileCacheMax:]
+  }
+  a.mu.Unlock()
+  return frames, nil
+}
+
+// frame returns the archived frame with time stamp t.
+func (a *hmArchive) frame(t int64) (hmFrame, hmRef, error) {
+  a.mu.Lock()
+  refs := a.refs
+  a.mu.Unlock()
+  i := sort.Search(len(refs), func(i int) bool { return refs[i].T >= t })
+  if i >= len(refs) || refs[i].T != t {
+    return hmFrame{}, hmRef{}, fmt.Errorf("no archived frame at %d", t)
+  }
+  ref := refs[i]
+  frames, err := a.readFrames(ref.file)
+  if err != nil {
+    return hmFrame{}, ref, err
+  }
+  for _, fr := range frames {
+    if fr.T == t {
+      return fr, ref, nil
+    }
+  }
+  return hmFrame{}, ref, fmt.Errorf("frame %d missing in %s", t, ref.file)
+}
+
+// writeHourly adds (or replaces) fr in the hourly file of day.
+func (a *hmArchive) writeHourly(day string, fr hmFrame) error {
+  a.fileMu.Lock()
+  defer a.fileMu.Unlock()
+  fn := hmFile(hmDirHourly, day)
+  var f hmHourlyFile
+  if uniReadJSON(fn, &f) != nil {
+    f = hmHourlyFile{}
+  }
+  f.Date = day
+  kept := make([]hmFrame, 0, len(f.Frames)+1)
+  for _, x := range f.Frames {
+    if x.T != fr.T {
+      kept = append(kept, x)
+    }
+  }
+  f.Frames = append(kept, fr)
+  sort.Slice(f.Frames, func(i, j int) bool { return f.Frames[i].T < f.Frames[j].T })
+  return uniWriteJSON(fn, f)
+}
+
+// hmMergePointLocked merges q into the day / week file of day: existing
+// values win unless overwrite. Caller holds fileMu.
+func hmMergePointLocked(sub, day, kind string, q hmQ, overwrite, live bool) error {
+  t := hmCloseUnix(day)
+  if t == 0 {
+    return fmt.Errorf("heatmap archive: bad day %q", day)
+  }
+  fn := hmFile(sub, day)
+  var f hmPointFile
+  if uniReadJSON(fn, &f) != nil || f.Q == nil {
+    f = hmPointFile{Q: hmQ{}}
+  }
+  f.Date, f.T, f.Kind = day, t, kind
+  if live {
+    f.Live = true
+  }
+  for k, v := range q {
+    if _, had := f.Q[k]; had && !overwrite {
+      continue
+    }
+    f.Q[k] = v
+  }
+  return uniWriteJSON(fn, f)
+}
+
+func (a *hmArchive) mergePoint(sub, day, kind string, q hmQ, overwrite, live bool) error {
+  a.fileMu.Lock()
+  defer a.fileMu.Unlock()
+  return hmMergePointLocked(sub, day, kind, q, overwrite, live)
+}
+
+// compact applies the retention tiers and refreshes the frame list.
+func (a *hmArchive) compact() {
+  if a.compactFiles() {
+    a.rebuildIndex()
+  }
+}
+
+func (a *hmArchive) compactFiles() bool {
+  a.fileMu.Lock()
+  defer a.fileMu.Unlock()
+  today, _ := hmParseDay(hmDay(time.Now()))
+  hourCut := today.AddDate(0, 0, -hmHourlyKeepDays).Format(isoDay)
+  dayCut := today.AddDate(0, 0, -hmDailyKeepDays).Format(isoDay)
+  changed := false
+
+  // Hourly files past hmHourlyKeepDays: keep only the close (day/).
+  hd := heatmapSubDir(hmDirHourly)
+  for _, n := range datedFiles(hd, "json") {
+    day := dayOf(n)
+    if day >= hourCut {
+      continue
+    }
+    fn := filepath.Join(hd, n)
+    var f hmHourlyFile
+    if uniReadJSON(fn, &f) == nil && len(f.Frames) > 0 && !hmPointIsLive(hmFile(hmDirDay, day)) {
+      last := f.Frames[len(f.Frames)-1]
+      if err := hmMergePointLocked(hmDirDay, day, hmKindDay, last.Q, true, true); err != nil {
+        a.log.Warn("heatmap archive: keeping hourly file, writing its close failed", "day", day, "err", err)
+        continue
+      }
+    }
+    if err := os.Remove(fn); err == nil {
+      changed = true
+      a.log.Info("heatmap archive: hourly frames compacted to the close", "day", day)
+    }
+  }
+
+  // Day files past hmDailyKeepDays: fold complete weeks into week/.
+  dd := heatmapSubDir(hmDirDay)
+  weeks := map[string][]string{} // Friday -> days
+  for _, n := range datedFiles(dd, "json") {
+    if day := dayOf(n); day < dayCut {
+      fri := hmWeekFriday(day)
+      weeks[fri] = append(weeks[fri], day)
+    }
+  }
+  for fri, days := range weeks {
+    ft, ok := hmParseDay(fri)
+    if !ok || ft.AddDate(0, 0, 2).Format(isoDay) >= dayCut { // Sunday of that week
+      continue
+    }
+    sort.Strings(days)
+    q := hmQ{}
+    growth := map[string]float64{}
+    for _, day := range days {
+      var f hmPointFile
+      if uniReadJSON(hmFile(hmDirDay, day), &f) != nil {
+        continue
+      }
+      for sym, v := range f.Q {
+        if c := hmVal(v, 1); c != nil {
+          g, had := growth[sym]
+          if !had {
+            g = 1
+          }
+          growth[sym] = g * (1 + *c/100)
+        }
+        prev := q[sym]
+        nv := hmVals{hmVal(v, 0), nil}
+        if nv[0] == nil {
+          nv[0] = hmVal(prev, 0)
+        }
+        if mc := hmVal(v, 2); mc != nil {
+          nv = append(nv, mc)
+        } else if mc := hmVal(prev, 2); mc != nil {
+          nv = append(nv, mc)
+        }
+        q[sym] = nv
+      }
+    }
+    for sym, g := range growth {
+      c := (g - 1) * 100
+      q[sym][1] = hmNum(&c, hmPctScale)
+    }
+    if err := hmMergePointLocked(hmDirWeek, fri, hmKindWeek, q, true, true); err != nil {
+      a.log.Warn("heatmap archive: writing week close failed", "week", fri, "err", err)
+      continue
+    }
+    for _, day := range days {
+      os.Remove(hmFile(hmDirDay, day))
+    }
+    changed = true
+    a.log.Info("heatmap archive: day closes compacted to the week close", "week", fri, "days", len(days))
+  }
+  return changed
+}
+
+// archiveSymbols: every universe ticker the yahoo collector accepts, S&P 500
+// first, then by market cap (the order of u.items).
+func (u *universe) archiveSymbols() []string {
+  u.mu.Lock()
+  items, sp := u.items, u.spKeys // replaced, never mutated
+  u.mu.Unlock()
+  seen := make(map[string]bool, len(items)+len(sp))
+  out := make([]string, 0, len(items)+len(sp))
+  add := func(t string) {
+    k := normTicker(t)
+    if _, ok := normSym(k); !ok || seen[k] {
+      return
+    }
+    seen[k] = true
+    out = append(out, k)
+  }
+  for _, k := range sp {
+    add(k)
+  }
+  for i := range items {
+    add(items[i].Ticker)
+  }
+  return out
+}
+
+// hmQuote: the fields of a quote-batch record the archive keeps.
+type hmQuote struct {
+  Price         *float64 `json:"price"`
+  ChangePercent *float64 `json:"changePercent"`
+  MarketCap     *float64 `json:"marketCap"`
+  MarketTime    string   `json:"marketTime"`
+  MarketState   string   `json:"marketState"`
+}
+
+// day: the ET day of the last regular-market trade ("" = unknown).
+func (q hmQuote) day() string {
+  t, err := time.Parse(time.RFC3339, q.MarketTime)
+  if err != nil {
+    return ""
+  }
+  return hmDay(t)
+}
+
+// hmSleepUntil sleeps until the wall clock reaches t, re-checking every
+// hmSleepChunk (timers may stop while a laptop is suspended).
+func hmSleepUntil(ctx context.Context, t time.Time) bool {
+  for {
+    d := time.Until(t)
+    if d <= 0 {
+      return ctx.Err() == nil
+    }
+    if d > hmSleepChunk {
+      d = hmSleepChunk
+    }
+    if !sleepCtx(ctx, d) {
+      return false
+    }
+  }
+}
+
+// hmNextSlot: the next snapshot after now (weekdays; holidays are found by
+// the probe).
+func hmNextSlot(now time.Time) (time.Time, string) {
+  e := hmET(now)
+  for d := 0; d < 8; d++ {
+    day := e.AddDate(0, 0, d)
+    if !hmWeekday(day) {
+      continue
+    }
+    for _, m := range hmSlotMins {
+      if t := hmAt(day, m); t.After(now) {
+        return t, hmKindHour
+      }
+    }
+    if t := hmAt(day, hmCloseSnapMin); t.After(now) {
+      return t, hmKindClose
+    }
+  }
+  return now.Add(time.Hour), hmKindHour
+}
+
+func (a *hmArchive) setSnapPhase(p string) {
+  a.mu.Lock()
+  a.snapPhase = p
+  a.mu.Unlock()
+}
+
+func (a *hmArchive) setSnapErr(err error) {
+  a.mu.Lock()
+  a.snapErr = errString(err)
+  a.mu.Unlock()
+  if err != nil {
+    a.log.Warn("heatmap archive: snapshot failed", "err", err)
+  }
+}
+
+func (a *hmArchive) waitUniverse(ctx context.Context) bool {
+  for len(a.uni.archiveSymbols()) == 0 {
+    if !sleepCtx(ctx, hmUniverseWait) {
+      return false
+    }
+  }
+  return true
+}
+
+// probe quotes hmProbeSymbol: its last trade day tells whether (and which)
+// session the regular-market fields belong to.
+func (a *hmArchive) probe(ctx context.Context) (hmQuote, error) {
+  envs, err := a.run.once(ctx, "yahoo", "quote-batch", hmProbeSymbol)
+  if err != nil {
+    return hmQuote{}, err
+  }
+  for _, e := range envs {
+    if !e.ok() {
+      continue
+    }
+    var q hmQuote
+    if json.Unmarshal(e.Data, &q) == nil && q.day() != "" {
+      return q, nil
+    }
+  }
+  msg := firstError(envs)
+  if msg == "" {
+    msg = "no market time"
+  }
+  return hmQuote{}, errors.New(msg)
+}
+
+// snapLoop runs the snapshot schedule.
+func (a *hmArchive) snapLoop(ctx context.Context) {
+  for ctx.Err() == nil {
+    if !a.waitUniverse(ctx) {
+      return
+    }
+    a.catchUpClose(ctx)
+    at, kind := hmNextSlot(time.Now())
+    a.mu.Lock()
+    a.nextSlot = at
+    a.mu.Unlock()
+    if !hmSleepUntil(ctx, at) {
+      return
+    }
+    if kind == hmKindHour && time.Since(at) > hmSlotLate {
+      a.log.Info("heatmap archive: hour slot missed (suspended?)", "slot", hmLabel(at.Unix(), kind))
+      continue
+    }
+    if err := a.runSlot(ctx, at, kind); err != nil {
+      a.setSnapErr(err)
+      if !sleepCtx(ctx, hmErrorWait) {
+        return
+      }
+    }
+  }
+}
+
+// runSlot takes the snapshot of one slot unless the market is closed today.
+func (a *hmArchive) runSlot(ctx context.Context, at time.Time, kind string) error {
+  day := hmDay(at)
+  pq, err := a.probe(ctx)
+  if err != nil {
+    return fmt.Errorf("probe %s: %w", hmProbeSymbol, err)
+  }
+  if pq.day() != day {
+    a.log.Info("heatmap archive: no session today (holiday), slot skipped", "day", day, "lastTrade", pq.day())
+    return nil
+  }
+  stamp := at
+  if kind == hmKindClose {
+    stamp = hmAt(hmET(at), hmSessionCloseMin)
+  }
+  err = a.snapshot(ctx, day, stamp, kind)
+  if kind == hmKindClose {
+    a.compact()
+  }
+  return err
+}
+
+// catchUpClose saves the close of the last session when it was missed (the
+// server was not running at hmCloseSnapMin): outside the session the
+// regular-market fields still hold that close.
+func (a *hmArchive) catchUpClose(ctx context.Context) {
+  now := time.Now()
+  e := hmET(now)
+  if m := e.Hour()*60 + e.Minute(); hmWeekday(e) && m >= hmSessionOpenMin && m < hmCloseSnapMin {
+    return // in the session: the close slot is still ahead
+  }
+  pq, err := a.probe(ctx)
+  if err != nil {
+    a.setSnapErr(fmt.Errorf("probe %s: %w", hmProbeSymbol, err))
+    return
+  }
+  day := pq.day()
+  if day == "" || pq.MarketState == hmMarketRegular || hmPointIsLive(hmFile(hmDirDay, day)) {
+    return
+  }
+  dt, _ := hmParseDay(day)
+  closeAt := hmAt(dt, hmSessionCloseMin)
+  if !now.After(closeAt) {
+    return
+  }
+  a.log.Info("heatmap archive: catching up a missed close", "day", day)
+  a.setSnapErr(a.snapshot(ctx, day, closeAt, hmKindClose))
+  a.compact()
+}
+
+// fetchQuotes runs `yahoo quote-batch` over syms (hmSnapChunk symbols per
+// collector run, 100 per upstream request) and keeps the quotes whose last
+// trade falls on day. other counts the quotes of another day.
+func (a *hmArchive) fetchQuotes(ctx context.Context, syms []string, day string) (hmQ, int, error) {
+  q := make(hmQ, len(syms))
+  other := 0
+  var lastErr error
+  extra := []string{
+    "QUBE_YAHOO_MIN_GAP=" + a.cfg.archiveGap.String(),
+    "QUBE_YAHOO_WAIT_PAUSE=1",
+  }
+  for start := 0; start < len(syms); start += hmSnapChunk {
+    end := start + hmSnapChunk
+    if end > len(syms) {
+      end = len(syms)
+    }
+    part := syms[start:end]
+    a.setSnapPhase(fmt.Sprintf("quotes %d/%d", start, len(syms)))
+    reqs := (len(part) + hmQuotesPerRequest - 1) / hmQuotesPerRequest
+    rctx, cancel := context.WithTimeout(ctx, time.Duration(reqs)*a.cfg.archiveGap*3+hmRunSlack)
+    _, err := a.run.execEnv(rctx, "yahoo", append([]string{"quote-batch"}, part...), extra, func(e Envelope) {
+      if !e.ok() {
+        return
+      }
+      var bq hmQuote
+      if json.Unmarshal(e.Data, &bq) != nil {
+        return
+      }
+      if bq.day() != day {
+        other++
+        return
+      }
+      q[normTicker(e.Provenance.Key)] = hmMake(bq.Price, bq.ChangePercent, bq.MarketCap)
+    })
+    cancel()
+    if ctx.Err() != nil {
+      return nil, other, ctx.Err()
+    }
+    if err != nil {
+      lastErr = err
+    }
+  }
+  if len(q) == 0 && lastErr != nil {
+    return nil, other, lastErr
+  }
+  return q, other, nil
+}
+
+// snapshot fetches every universe ticker and stores the frame (close: also
+// the day file).
+func (a *hmArchive) snapshot(ctx context.Context, day string, stamp time.Time, kind string) error {
+  syms := a.uni.archiveSymbols()
+  if len(syms) == 0 {
+    return errors.New("universe not loaded yet")
+  }
+  a.mu.Lock()
+  a.snapBusy = true
+  a.mu.Unlock()
+  defer func() {
+    a.mu.Lock()
+    a.snapBusy, a.snapPhase = false, ""
+    a.mu.Unlock()
+  }()
+  began := time.Now()
+  q, other, err := a.fetchQuotes(ctx, syms, day)
+  if err != nil {
+    return err
+  }
+  if len(q) == 0 {
+    return fmt.Errorf("no quotes of %s (%d of another day)", day, other)
+  }
+  fr := hmFrame{T: stamp.Unix(), Kind: kind, Q: q}
+  if err := a.writeHourly(day, fr); err != nil {
+    return err
+  }
+  if kind == hmKindClose {
+    if err := a.mergePoint(hmDirDay, day, hmKindDay, q, true, true); err != nil {
+      return err
+    }
+  }
+  a.rebuildIndex()
+  label := hmLabel(fr.T, kind)
+  a.mu.Lock()
+  a.lastSnap, a.lastLabel, a.lastCount, a.snapErr = nowRFC3339(), label, len(q), ""
+  a.mu.Unlock()
+  a.log.Info("heatmap archive: snapshot saved", "frame", label, "quotes", len(q), "symbols", len(syms),
+    "otherDay", other, "took", time.Since(began).Round(time.Second).String())
+  return nil
+}
+
+// pendingBackfill: universe tickers not backfilled yet (and not failed
+// within hmBackfillRetry), archiveSymbols order.
+func (a *hmArchive) pendingBackfill() []string {
+  syms := a.uni.archiveSymbols()
+  now := time.Now()
+  a.mu.Lock()
+  defer a.mu.Unlock()
+  out := make([]string, 0, len(syms))
+  for _, s := range syms {
+    if _, done := a.bfDone[s]; done {
+      continue
+    }
+    if t, ok := a.bfFailed[s]; ok && now.Sub(t) < hmBackfillRetry {
+      continue
+    }
+    out = append(out, s)
+  }
+  return out
+}
+
+// backfillLoop fills the archive from daily charts, hmBackfillFlush tickers
+// per batch; new universe tickers are picked up later.
+func (a *hmArchive) backfillLoop(ctx context.Context) {
+  for ctx.Err() == nil {
+    if !a.waitUniverse(ctx) {
+      return
+    }
+    pending := a.pendingBackfill()
+    a.mu.Lock()
+    a.bfPending, a.bfActive = len(pending), len(pending) > 0
+    a.mu.Unlock()
+    if len(pending) == 0 {
+      if !sleepCtx(ctx, hmBackfillIdle) {
+        return
+      }
+      continue
+    }
+    if len(pending) > hmBackfillFlush {
+      pending = pending[:hmBackfillFlush]
+    }
+    err := a.backfillBatch(ctx, pending)
+    a.mu.Lock()
+    a.bfErr, a.bfPhase = errString(err), ""
+    a.mu.Unlock()
+    if err != nil && ctx.Err() == nil {
+      a.log.Warn("heatmap archive: backfill batch failed", "err", err)
+      if !sleepCtx(ctx, hmErrorWait) {
+        return
+      }
+    }
+  }
+}
+
+// hmPermanentChartError: Yahoo has no chart for the symbol (do not retry).
+func hmPermanentChartError(msg string) bool {
+  m := strings.ToLower(msg)
+  return strings.Contains(m, "not found") || strings.Contains(m, "delisted") ||
+    strings.Contains(m, "no data") || strings.Contains(m, "404")
+}
+
+// backfillBatch charts syms (hmBackfillChunk per collector run at the
+// background gap), merges the closes into day/ and week/ (existing values
+// win) and records the tickers as done.
+func (a *hmArchive) backfillBatch(ctx context.Context, syms []string) error {
+  today := hmDay(time.Now())
+  td, _ := hmParseDay(today)
+  cutDaily := td.AddDate(0, 0, -hmBackfillDailyDays).Format(isoDay)
+  daily := map[string]hmQ{}
+  weekly := map[string]hmQ{}
+  done := map[string]bool{}
+  failed := map[string]bool{}
+  var lastErr error
+  extra := []string{
+    "QUBE_YAHOO_MIN_GAP=" + a.cfg.yahooBgGap.String(),
+    "QUBE_YAHOO_WAIT_PAUSE=1",
+  }
+  for start := 0; start < len(syms); start += hmBackfillChunk {
+    end := start + hmBackfillChunk
+    if end > len(syms) {
+      end = len(syms)
+    }
+    part := syms[start:end]
+    a.mu.Lock()
+    a.bfPhase = fmt.Sprintf("charts %s..%s", part[0], part[len(part)-1])
+    a.mu.Unlock()
+    rctx, cancel := context.WithTimeout(ctx, time.Duration(len(part))*a.cfg.yahooBgGap*2+hmRunSlack)
+    args := append([]string{"chart", "-range", a.cfg.archiveBackfillRange, "-interval", "1d"}, part...)
+    _, err := a.run.execEnv(rctx, "yahoo", args, extra, func(e Envelope) {
+      if e.Provenance.Endpoint != "chart" {
+        return
+      }
+      sym := normTicker(e.Provenance.Key)
+      if !e.ok() {
+        if hmPermanentChartError(e.Provenance.Error) {
+          done[sym] = true
+        } else {
+          failed[sym] = true
+        }
+        return
+      }
+      var c struct {
+        Timestamps []int64    `json:"timestamps"`
+        Close      []*float64 `json:"close"`
+      }
+      if json.Unmarshal(e.Data, &c) != nil {
+        failed[sym] = true
+        return
+      }
+      hmBackfillSeries(sym, c.Timestamps, c.Close, today, cutDaily, daily, weekly)
+      done[sym] = true
+    })
+    cancel()
+    if ctx.Err() != nil {
+      return ctx.Err()
+    }
+    if err != nil {
+      lastErr = err
+    }
+  }
+  a.mu.Lock()
+  a.bfPhase = fmt.Sprintf("merging %d tickers", len(done))
+  a.mu.Unlock()
+  a.fileMu.Lock()
+  var werr error
+  for day, q := range daily {
+    if err := hmMergePointLocked(hmDirDay, day, hmKindDay, q, false, false); err != nil {
+      werr = err
+    }
+  }
+  for day, q := range weekly {
+    if err := hmMergePointLocked(hmDirWeek, day, hmKindWeek, q, false, false); err != nil {
+      werr = err
+    }
+  }
+  a.fileMu.Unlock()
+  if werr != nil {
+    return werr // nothing recorded as done: the batch is retried
+  }
+  now := time.Now()
+  a.mu.Lock()
+  for _, s := range syms {
+    switch {
+    case done[s]:
+      a.bfDone[s] = today
+      delete(a.bfFailed, s)
+    default: // failed or no answer (run cut short): retried after hmBackfillRetry
+      a.bfFailed[s] = now
+    }
+  }
+  st := hmBackfillState{Range: a.cfg.archiveBackfillRange, Done: make(map[string]string, len(a.bfDone))}
+  for k, v := range a.bfDone {
+    st.Done[k] = v
+  }
+  a.mu.Unlock()
+  if err := uniWriteJSON(hmBackfillFn(), st); err != nil {
+    a.log.Warn("heatmap archive: writing backfill state failed", "err", err)
+  }
+  a.rebuildIndex()
+  a.log.Info("heatmap archive: backfill batch merged", "tickers", len(done), "failed", len(failed),
+    "unanswered", len(syms)-len(done)-len(failed), "days", len(daily), "weeks", len(weekly))
+  if len(done) == 0 && lastErr != nil {
+    return lastErr
+  }
+  return nil
+}
+
+// hmBackfillSeries turns one ticker's daily bars into day closes (from
+// cutDaily on, change vs the previous bar) and week closes before that (last
+// bar of each week, change vs the previous week's last bar). Today is left
+// to the snapshots.
+func hmBackfillSeries(sym string, ts []int64, closes []*float64, today, cutDaily string, daily, weekly map[string]hmQ) {
+  type bar struct {
+    day string
+    c   float64
+  }
+  bars := make([]bar, 0, len(ts))
+  for i, t := range ts {
+    if i >= len(closes) || closes[i] == nil || *closes[i] <= 0 || *closes[i] != *closes[i] {
+      continue
+    }
+    d := hmDay(time.Unix(t, 0))
+    if d >= today {
+      continue
+    }
+    if n := len(bars); n > 0 && bars[n-1].day == d {
+      bars[n-1].c = *closes[i]
+      continue
+    }
+    bars = append(bars, bar{d, *closes[i]})
+  }
+  put := func(m map[string]hmQ, day string, price, prev float64) {
+    if m[day] == nil {
+      m[day] = hmQ{}
+    }
+    c := (price/prev - 1) * 100
+    m[day][sym] = hmMake(&price, &c, nil)
+  }
+  weekPrev := 0.0 // last close of the previous week
+  for i, b := range bars {
+    if b.day >= cutDaily {
+      if i > 0 {
+        put(daily, b.day, b.c, bars[i-1].c)
+      }
+      continue
+    }
+    fri := hmWeekFriday(b.day)
+    if i+1 < len(bars) && hmWeekFriday(bars[i+1].day) == fri {
+      continue // not the week's last bar (or the week runs into the daily window)
+    }
+    if weekPrev > 0 {
+      put(weekly, fri, b.c, weekPrev)
+    }
+    weekPrev = b.c
+  }
+}
+
+// GET /api/v2/heatmap-archive              frame list (oldest first) + status
+// GET /api/v2/heatmap-archive?t=UNIX       one frame: {t, kind, label, count,
+//     q: {SYM: [price, changePercent, marketCap?]}}; index=sp500 limits q
+//     to the current S&P 500 members
+func (s *server) handleHeatmapArchive(w http.ResponseWriter, r *http.Request) {
+  q := r.URL.Query()
+  raw := strings.TrimSpace(q.Get("t"))
+  if raw == "" {
+    writeJSON(w, r, http.StatusOK, s.arc.indexBody())
+    return
+  }
+  t, err := strconv.ParseInt(raw, 10, 64)
+  if err != nil {
+    writeJSON(w, r, http.StatusBadRequest, map[string]any{"error": "t must be a unix time"})
+    return
+  }
+  fr, ref, err := s.arc.frame(t)
+  if err != nil {
+    writeJSON(w, r, http.StatusNotFound, map[string]any{"error": err.Error()})
+    return
+  }
+  vals := fr.Q
+  if strings.EqualFold(strings.TrimSpace(q.Get("index")), "sp500") {
+    s.uni.mu.Lock()
+    sp := s.uni.spKeys
+    s.uni.mu.Unlock()
+    vals = make(hmQ, len(sp))
+    for _, k := range sp {
+      if v, ok := fr.Q[k]; ok {
+        vals[k] = v
+      }
+    }
+  }
+  writeJSON(w, r, http.StatusOK, map[string]any{
+    "t": fr.T, "kind": fr.Kind, "label": ref.Label, "count": len(vals), "q": vals,
+  })
+}
+
+func (a *hmArchive) indexBody() map[string]any {
+  pausedUntil := yahooPausedUntil(a.cfg.yahooPaceFile)
+  a.mu.Lock()
+  defer a.mu.Unlock()
+  snap := map[string]any{
+    "enabled": a.cfg.archiveAuto, "busy": a.snapBusy, "phase": nilIfEmpty(a.snapPhase),
+    "last": nilIfEmpty(a.lastSnap), "lastFrame": nilIfEmpty(a.lastLabel), "lastQuotes": a.lastCount,
+    "gapMs": a.cfg.archiveGap.Milliseconds(),
+  }
+  if !a.nextSlot.IsZero() {
+    snap["next"] = a.nextSlot.UTC().Format(time.RFC3339)
+    snap["nextLabel"] = hmLabel(a.nextSlot.Unix(), hmKindHour)
+  }
+  if a.snapErr != "" {
+    snap["error"] = a.snapErr
+  }
+  bf := map[string]any{
+    "enabled": a.cfg.archiveBackfill, "active": a.bfActive, "done": len(a.bfDone),
+    "pending": a.bfPending, "range": a.cfg.archiveBackfillRange, "phase": nilIfEmpty(a.bfPhase),
+    "etaSeconds": int64((time.Duration(a.bfPending) * a.cfg.yahooBgGap).Seconds()),
+  }
+  if a.bfErr != "" {
+    bf["error"] = a.bfErr
+  }
+  if !pausedUntil.IsZero() {
+    bf["pausedUntil"] = pausedUntil.UTC().Format(time.RFC3339)
+  }
+  refs := a.refs
+  if refs == nil {
+    refs = []hmRef{}
+  }
+  return map[string]any{
+    "frames": refs, "count": len(refs),
+    "status": map[string]any{
+      "snapshot": snap, "backfill": bf, "dir": heatmapDir(),
+      "tiers": map[string]any{
+        "hourlyDays": hmHourlyKeepDays, "dailyDays": hmDailyKeepDays, "backfillDailyDays": hmBackfillDailyDays,
+      },
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Streaming: SSE, NDJSON and WebSocket transports over the hub
 // ---------------------------------------------------------------------------
 
@@ -4584,6 +5851,7 @@ func (s *server) routes() http.Handler {
   mux.HandleFunc("/api/v2/quote-batch", s.handleQuoteBatch)
   mux.HandleFunc("/api/v2/universe", s.handleUniverse)
   mux.HandleFunc("/api/v2/universe/status", s.handleUniverseStatus)
+  mux.HandleFunc("/api/v2/heatmap-archive", s.handleHeatmapArchive)
 
   mux.HandleFunc("/api/v2/stream", s.handleStream)
   mux.HandleFunc("/api/v2/dense", s.handleDense)

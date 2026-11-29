@@ -42,10 +42,11 @@ email: you@example.com
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | config: `.settings.yaml` (backend), `settings.json` (terminal) | `~/.config/market-terminal` | `~/Library/Preferences/market-terminal` | `%APPDATA%\market-terminal` |
+| data: news archive, heatmap archive | `~/.local/share/market-terminal` | `~/Library/Application Support/market-terminal` | `%LOCALAPPDATA%\market-terminal` |
 | cache: EDGAR, Yahoo, S&P 500 downloads | `~/.cache/market-terminal` | `~/Library/Caches/market-terminal` | `%LOCALAPPDATA%\market-terminal\Cache` |
 | state: rate-limit lock files | `~/.local/state/market-terminal` | `~/Library/Application Support/market-terminal` | `%LOCALAPPDATA%\market-terminal` |
 
-`XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` are used when set
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` are used when set
 (also on macOS).
 
 The backend listens on `127.0.0.1:4032` (`-listen` or `QUBE_LISTEN` to

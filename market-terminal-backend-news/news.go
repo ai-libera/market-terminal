@@ -10,8 +10,14 @@
 //   go run news.go breaking -every 60s                 # high-urgency only
 //   go run news.go article https://www.cnbc.com/2026/10/14/some-story.html
 //   go run news.go sources
+//   go run news.go search -since 72h fed "rate cut"    # grep the on-disk archive
+//   go run news.go search -tickers NVDA -limit 20
 //
-// Env: QUBE_NEWS_UA overrides the User-Agent.
+// feed/breaking append every newly seen article (before filtering) to
+// <archive>/YYYY-MM-DD.jsonl (default <data dir>/news, -archive "" disables);
+// `search` scans those files newest-first.
+//
+// Env: QUBE_NEWS_UA overrides the User-Agent, QUBE_NEWS_ARCHIVE the archive dir.
 package main
 
 import (
@@ -34,12 +40,15 @@ import (
   "net/url"
   "os"
   "os/signal"
+  "path/filepath"
   "regexp"
   "sort"
   "strings"
   "sync"
   "syscall"
   "time"
+
+  common "market-terminal/common/go"
 )
 
 const (
@@ -55,6 +64,7 @@ func main() {
     {"breaking", "[same flags as feed]", "feed restricted to high-urgency items", cmdBreaking},
     {"article", "[-any-host] URL", "readable-text extraction of an article (SSRF-guarded)", cmdArticle},
     {"sources", "", "list configured feeds", cmdSources},
+    {"search", "[-dir] [-since] [-tickers] [-sources] [-any] [-limit] WORDS...", "keyword search over the on-disk archive (newest first)", cmdSearch},
   })
 }
 
@@ -616,7 +626,14 @@ func runFeed(ctx context.Context, name string, args []string, defaultUrgency str
   urgency := fs.String("urgency", defaultUrgency, "comma list: high, medium, low")
   since := fs.Duration("since", 0, "only items published within this window (e.g. 6h)")
   limit := fs.Int("limit", 40, "max items per poll (newest)")
+  archiveDir := fs.String("archive", envOr(archiveEnv, defaultArchiveDir()), "append every new article to DIR/YYYY-MM-DD.jsonl for `search` (\"\" = off, env "+archiveEnv+")")
+  keepDays := fs.Int("keep", 0, "with -archive, delete day files older than N days (0 = keep forever)")
   parseArgs(fs, args)
+  ar, err := openArchive(strings.TrimSpace(*archiveDir), *keepDays)
+  if err != nil {
+    logger.Warn("archive disabled", "dir", *archiveDir, "err", err)
+    ar = nil
+  }
   ff := &feedFilter{
     tickers:    setFrom(*tickers, true),
     keyword:    strings.ToLower(strings.TrimSpace(*keyword)),
@@ -640,16 +657,20 @@ func runFeed(ctx context.Context, name string, args []string, defaultUrgency str
     if err != nil {
       return err
     }
-    var items []Article
+    var items, unique []Article
     for _, a := range all {
       k := titleKey(a.Title)
       if id, ok := titles[k]; ok && id != a.ID {
         continue // same story from another feed
       }
       titles[k] = a.ID
+      unique = append(unique, a)
       if ff.keep(a) {
         items = append(items, a)
       }
+    }
+    if err := ar.add(unique); err != nil { // archive is unfiltered on purpose
+      logger.Warn("archive write failed", "err", err)
     }
     if len(titles) > 50000 {
       titles = map[string]string{}
@@ -675,6 +696,350 @@ func cmdFeed(ctx context.Context, args []string) error { return runFeed(ctx, "fe
 
 func cmdBreaking(ctx context.Context, args []string) error {
   return runFeed(ctx, "breaking", args, "high")
+}
+
+// ---------------------------------------------------------------------------
+// On-disk archive + keyword search
+// ---------------------------------------------------------------------------
+//
+// One append-only JSONL file per UTC day. Appending (one write per poll) is
+// used instead of temp-file+rename because the files only ever grow and
+// rewriting them every poll would be wasteful; a torn final line from a crash
+// is skipped by the reader and fenced off with a newline by the next append.
+
+const (
+  archiveEnv        = envPrefix + "ARCHIVE"
+  archiveExt        = ".jsonl"
+  archiveDayFmt     = "2006-01-02"
+  archiveSeenDays   = 3       // days of IDs kept in memory for de-duplication
+  archiveMaxLine    = 1 << 20 // longest JSONL line the scanner accepts
+  archiveFileMode   = 0o644
+  archiveDirMode    = 0o755
+  defaultSearchMax  = 100
+)
+
+// defaultArchiveDir: the archive is collected history, so it lives in the
+// data dir (see common.DataDir).
+func defaultArchiveDir() string {
+  return filepath.Join(common.DataDir("market-terminal"), "news")
+}
+
+type archivedArticle struct {
+  Article
+  ArchivedAt string `json:"archivedAt"`
+}
+
+type archive struct {
+  dir       string
+  keepDays  int
+  seen      map[string]string // article id -> archive day
+  lastPrune string
+}
+
+func openArchive(dir string, keepDays int) (*archive, error) {
+  if dir == "" {
+    return nil, nil
+  }
+  if err := os.MkdirAll(dir, archiveDirMode); err != nil {
+    return nil, err
+  }
+  ar := &archive{dir: dir, keepDays: keepDays, seen: map[string]string{}}
+  now := time.Now().UTC()
+  for i := 0; i < archiveSeenDays; i++ {
+    day := now.AddDate(0, 0, -i).Format(archiveDayFmt)
+    err := scanArchiveFile(ar.path(day), func(line []byte) {
+      var a struct {
+        ID string `json:"id"`
+      }
+      if json.Unmarshal(line, &a) == nil && a.ID != "" {
+        ar.seen[a.ID] = day
+      }
+    })
+    if err != nil {
+      logger.Warn("archive scan failed", "file", ar.path(day), "err", err)
+    }
+  }
+  return ar, nil
+}
+
+func (ar *archive) path(day string) string { return filepath.Join(ar.dir, day+archiveExt) }
+
+// add appends articles not archived before. Safe to call on a nil archive.
+func (ar *archive) add(items []Article) error {
+  if ar == nil {
+    return nil
+  }
+  now := time.Now().UTC()
+  day := now.Format(archiveDayFmt)
+  ar.prune(now, day)
+  var buf bytes.Buffer
+  enc := json.NewEncoder(&buf)
+  enc.SetEscapeHTML(false) // keep '&', '<', '>' literal so raw-line grep works
+  var added []string
+  for _, a := range items {
+    if _, ok := ar.seen[a.ID]; ok {
+      continue
+    }
+    if err := enc.Encode(archivedArticle{Article: a, ArchivedAt: now.Format(time.RFC3339)}); err != nil {
+      return err
+    }
+    ar.seen[a.ID] = day
+    added = append(added, a.ID)
+  }
+  if len(added) == 0 {
+    return nil
+  }
+  err := appendLines(ar.path(day), buf.Bytes())
+  if err != nil {
+    for _, id := range added { // retry them on the next poll
+      delete(ar.seen, id)
+    }
+  }
+  return err
+}
+
+func appendLines(path string, b []byte) error {
+  f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, archiveFileMode)
+  if err != nil {
+    return err
+  }
+  if st, err := f.Stat(); err == nil && st.Size() > 0 {
+    last := make([]byte, 1)
+    if _, err := f.ReadAt(last, st.Size()-1); err == nil && last[0] != '\n' {
+      b = append([]byte{'\n'}, b...) // fence off a torn line
+    }
+  }
+  _, err = f.Write(b)
+  if cerr := f.Close(); err == nil {
+    err = cerr
+  }
+  return err
+}
+
+// prune forgets old IDs and, once per day, deletes day files past keepDays.
+func (ar *archive) prune(now time.Time, today string) {
+  if ar.lastPrune == today {
+    return
+  }
+  ar.lastPrune = today
+  cutoff := now.AddDate(0, 0, -archiveSeenDays).Format(archiveDayFmt)
+  for id, d := range ar.seen {
+    if d < cutoff {
+      delete(ar.seen, id)
+    }
+  }
+  if ar.keepDays <= 0 {
+    return
+  }
+  oldest := now.AddDate(0, 0, -ar.keepDays).Format(archiveDayFmt)
+  days, err := archiveDays(ar.dir)
+  if err != nil {
+    logger.Warn("archive prune failed", "err", err)
+    return
+  }
+  for _, d := range days {
+    if d < oldest {
+      if err := os.Remove(ar.path(d)); err != nil {
+        logger.Warn("archive prune failed", "file", ar.path(d), "err", err)
+      }
+    }
+  }
+}
+
+// archiveDays lists the YYYY-MM-DD day files in dir, newest first.
+func archiveDays(dir string) ([]string, error) {
+  ents, err := os.ReadDir(dir)
+  if err != nil {
+    return nil, err
+  }
+  var days []string
+  for _, e := range ents {
+    name := e.Name()
+    if e.IsDir() || !strings.HasSuffix(name, archiveExt) {
+      continue
+    }
+    d := strings.TrimSuffix(name, archiveExt)
+    if _, err := time.Parse(archiveDayFmt, d); err == nil {
+      days = append(days, d)
+    }
+  }
+  sort.Sort(sort.Reverse(sort.StringSlice(days)))
+  return days, nil
+}
+
+// scanArchiveFile calls fn for every non-empty line; a missing file is not an error.
+func scanArchiveFile(path string, fn func(line []byte)) error {
+  f, err := os.Open(path)
+  if err != nil {
+    if errors.Is(err, os.ErrNotExist) {
+      return nil
+    }
+    return err
+  }
+  defer f.Close()
+  sc := bufio.NewScanner(f)
+  sc.Buffer(make([]byte, 64<<10), archiveMaxLine)
+  for sc.Scan() {
+    if line := bytes.TrimSpace(sc.Bytes()); len(line) > 0 {
+      fn(line)
+    }
+  }
+  return sc.Err()
+}
+
+type searchQuery struct {
+  terms   []string // lower-case
+  any     bool
+  tickers map[string]bool
+  sources map[string]bool
+  cutoff  time.Time
+  limit   int
+}
+
+// prefilter is the cheap grep step on the raw JSON line, run before decoding.
+func (q *searchQuery) prefilter(line []byte) bool {
+  if len(q.terms) == 0 {
+    return true
+  }
+  low := bytes.ToLower(line)
+  for _, t := range q.terms {
+    // JSON escapes '"', '\' and control chars; don't grep for those raw
+    hit := strings.ContainsAny(t, "\"\\") || bytes.Contains(low, []byte(t))
+    if q.any && hit {
+      return true
+    }
+    if !q.any && !hit {
+      return false
+    }
+  }
+  return !q.any
+}
+
+func (a *archivedArticle) when() time.Time {
+  if t, err := time.Parse(time.RFC3339, a.PublishedAt); err == nil {
+    return t
+  }
+  t, _ := time.Parse(time.RFC3339, a.ArchivedAt)
+  return t
+}
+
+func (q *searchQuery) match(a *archivedArticle) bool {
+  if len(q.tickers) > 0 && !q.tickers["ALL"] {
+    hit := false
+    for _, t := range a.Tickers {
+      hit = hit || q.tickers[t]
+    }
+    if !hit {
+      return false
+    }
+  }
+  if len(q.sources) > 0 && !q.sources["all"] && !q.sources[strings.ToLower(a.Source)] {
+    return false
+  }
+  if !q.cutoff.IsZero() && a.when().Before(q.cutoff) {
+    return false
+  }
+  if len(q.terms) == 0 {
+    return true
+  }
+  text := strings.ToLower(a.Title + "\n" + a.Summary + "\n" + a.Source + "\n" + strings.Join(a.Tickers, " "))
+  for _, t := range q.terms {
+    hit := strings.Contains(text, t)
+    if q.any && hit {
+      return true
+    }
+    if !q.any && !hit {
+      return false
+    }
+  }
+  return !q.any
+}
+
+func searchArchive(ctx context.Context, dir string, q *searchQuery) ([]archivedArticle, error) {
+  days, err := archiveDays(dir)
+  if err != nil {
+    if errors.Is(err, os.ErrNotExist) {
+      return nil, fmt.Errorf("no archive at %s (run `feed -every 90s` to build one)", dir)
+    }
+    return nil, err
+  }
+  var hits []archivedArticle
+  seen := map[string]bool{}
+  for _, day := range days {
+    if err := ctx.Err(); err != nil {
+      return nil, err
+    }
+    if !q.cutoff.IsZero() {
+      if t, err := time.Parse(archiveDayFmt, day); err == nil && t.AddDate(0, 0, 1).Before(q.cutoff) {
+        break // this and all older files were archived before the window
+      }
+    }
+    path := filepath.Join(dir, day+archiveExt)
+    err := scanArchiveFile(path, func(line []byte) {
+      if !q.prefilter(line) {
+        return
+      }
+      var a archivedArticle
+      if json.Unmarshal(line, &a) != nil || a.ID == "" || seen[a.ID] {
+        return // torn line or duplicate from a concurrent feed/breaking run
+      }
+      if q.match(&a) {
+        seen[a.ID] = true
+        hits = append(hits, a)
+      }
+    })
+    if err != nil {
+      logger.Warn("archive scan failed", "file", path, "err", err)
+    }
+    if q.limit > 0 && len(hits) >= q.limit {
+      break // older files can only hold older stories
+    }
+  }
+  sort.SliceStable(hits, func(i, j int) bool { return hits[i].when().After(hits[j].when()) })
+  if q.limit > 0 && len(hits) > q.limit {
+    hits = hits[:q.limit]
+  }
+  return hits, nil
+}
+
+func cmdSearch(ctx context.Context, args []string) error {
+  var o opts
+  fs := newFlags("search", &o)
+  dir := fs.String("dir", envOr(archiveEnv, defaultArchiveDir()), "archive directory written by feed/breaking (env "+archiveEnv+")")
+  since := fs.Duration("since", 0, "only items published within this window (e.g. 72h; 0 = whole archive)")
+  tickers := fs.String("tickers", "", "comma list of tickers to require (ALL = any)")
+  sources := fs.String("sources", "", "comma list of sources (see `sources`)")
+  anyTerm := fs.Bool("any", false, "match any keyword instead of all of them")
+  limit := fs.Int("limit", defaultSearchMax, "max results, newest first (0 = unlimited)")
+  pos := parseArgs(fs, args)
+  q := &searchQuery{
+    any:     *anyTerm,
+    tickers: setFrom(*tickers, true),
+    sources: setFrom(*sources, false),
+    limit:   *limit,
+  }
+  for _, p := range pos {
+    if t := strings.ToLower(strings.TrimSpace(p)); t != "" {
+      q.terms = append(q.terms, t)
+    }
+  }
+  if len(q.terms) == 0 && len(q.tickers) == 0 && len(q.sources) == 0 {
+    return errors.New("search: give at least one keyword, -tickers or -sources")
+  }
+  d := newDelta(o.all)
+  return loop(ctx, &o, func(ctx context.Context) error {
+    if *since > 0 {
+      q.cutoff = time.Now().Add(-*since)
+    }
+    hits, err := searchArchive(ctx, *dir, q)
+    if err != nil {
+      return fmt.Errorf("search: %w", err)
+    }
+    for i := range hits { // newest first
+      d.publish(envOK("search", hits[i].ID, qDelayed, hits[i]))
+    }
+    return nil
+  })
 }
 
 // ---------------------------------------------------------------------------

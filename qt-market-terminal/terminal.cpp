@@ -80,6 +80,38 @@
 // weights and contributions, and the average that yields the headline score.
 // Requires EXTRA_DATA_PANELS.
 #define FNG_TOP_BUTTON
+// Solid red / green fills with text on them (chart last-price tag, analyst
+// strong-buy / strong-sell segments, finished universe progress bar) use
+// #ea0017 / #00943e in both themes, with white #fff text.
+#define WHITE_TEXT_ON_RED_GREEN
+// Light theme: neutral accents instead of amber / peach. The accent color
+// (panel titles, column headers, active ticker, checked buttons, selected tab)
+// becomes dark grey and the panel title bars / selected tab light grey.
+// Requires LIGHT_THEME.
+#define LIGHT_NEUTRAL_ACCENTS
+// Heatmap quote progress bar ("quotes %v/%m"): always white text. On a light
+// trough (light theme) the trough becomes a mid grey so the text stays legible.
+#define HM_PROGRESS_WHITE_TEXT
+// Heatmap time slider: a TIME bar under the heatmap bar steps through the
+// backend's heatmap archive (GET /api/v2/heatmap-archive: hourly snapshots
+// of every ticker during market hours for 14 days, day closes for a year,
+// week closes before; backfilled from daily charts). LIVE (or the slider's
+// right end) returns to live quotes; [ and ] step one frame. Requires HEATMAP.
+#define HEATMAP_ARCHIVE
+// Quant analysis: ANALYSE in the command bar (Ctrl+Shift+A, next to HEATMAP)
+// swaps the workspace for a single-ticker study built from daily (and 60m)
+// bars of GET /api/yfin/chart:
+//   CYC  Fourier periodogram of the returns (white-noise significance) plus
+//        hour-of-day / weekday / month / month-of-quarter seasonality
+//   JMP  Lee-Mykland jump test + Haar wavelet (MODWT, causal) shock scalogram,
+//        Merton jump-diffusion estimates
+//   ITO  geometric Brownian motion price ranges via Ito's lemma, with the
+//        historic coverage of the bands
+//   PCA  correlation matrix of the ticker and a peer list, eigen factors,
+//        loadings, similarity and factor groups
+// Typing a ticker in the command line while the page is shown analyses it.
+// Peers and lookback are persisted in the settings. Requires HEATMAP.
+#define QUANT_ANALYSIS
 
 #include <QApplication>
 #include <QMainWindow>
@@ -127,6 +159,18 @@
 #ifdef HEATMAP_CLUSTERS
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QSignalBlocker>
+#endif
+#ifdef HEATMAP_ARCHIVE
+#include <QSlider>
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QSignalBlocker>
+#endif
+#ifdef QUANT_ANALYSIS
+#include <QtCore/QTimeZone>
+#include <QtCore/QMap>
+#include <QtCore/QSignalBlocker>
+#include <algorithm>
+#include <initializer_list>
 #endif
 
 #include <QtGui/QPainter>
@@ -223,6 +267,21 @@ static const char *UNIVERSE_LABEL_ALL = "All tickers sectors";
 #ifdef HEATMAP
 static const char *ROUTE_UNIVERSE = "/api/v2/universe";
 static const char *ROUTE_QUOTE_BATCH = "/api/v2/quote-batch";
+#ifdef HEATMAP_ARCHIVE
+static const char *ROUTE_HEATMAP_ARCHIVE = "/api/v2/heatmap-archive";
+static const char *HM_ARCHIVE_TIME_TEXT = "TIME";
+static const char *HM_ARCHIVE_LIVE_TEXT = "LIVE";
+static const char *HM_ARCHIVE_KIND_HOUR = "hour";
+static const char *HM_ARCHIVE_KIND_CLOSE = "close";
+static const char *HM_ARCHIVE_KIND_DAY = "day";
+static const char *HM_ARCHIVE_KIND_WEEK = "week";
+static const char *HM_ARCHIVE_PREV_KEY = "[";
+static const char *HM_ARCHIVE_NEXT_KEY = "]";
+static const int HM_ARCHIVE_DEBOUNCE_MS = 200;               // slider drag -> fetch
+static const int HM_ARCHIVE_INDEX_MAX_AGE_MS = 5 * 60 * 1000;  // frame list refresh
+static const int HM_ARCHIVE_SLIDER_MIN_W = 240;
+static const int HM_ARCHIVE_LABEL_MIN_W = 300;
+#endif
 static const char *HEATMAP_BTN_TEXT = "HEATMAP";
 static const char *HEATMAP_SHORTCUT = "Ctrl+Shift+H";
 static const char *HEATMAP_TITLE = "HMAP  S&P 500 HEATMAP";
@@ -295,6 +354,87 @@ static const char *HM_HOME_COUNTRY = "United States";
 static const char *HM_EQUITY_TYPE = "EQUITY";
 static const char *HM_OTC_MARK = "OTC";  // EDGAR exchange of OTC listings
 #endif
+#endif
+
+#ifdef QUANT_ANALYSIS
+static const char *QA_BTN_TEXT = "ANALYSE";
+static const char *QA_SHORTCUT = "Ctrl+Shift+A";
+static const char *QA_TITLE = "QNT  QUANT ANALYSIS";
+static const char *SETTINGS_QA_PEERS_KEY = "analysePeers";
+static const char *SETTINGS_QA_RANGE_KEY = "analyseRange";
+static const char *QA_DEFAULT_PEERS =
+    "SPY,QQQ,AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AVGO,JPM,BAC,GS,XOM,CVX,"
+    "JNJ,UNH,LLY,PFE,WMT,PG,KO,HD,CAT,BA,NEE";
+static const char *QA_DEFAULT_RANGE = "2y";
+static const char *QA_DAILY_INTERVAL = "1d";
+static const char *QA_INTRADAY_RANGE = "6mo";   // Yahoo: 60m bars up to 730d
+static const char *QA_INTRADAY_INTERVAL = "60m";
+static const char *QA_EXCHANGE_TZ = "America/New_York";
+static const char *QA_DATE_FMT = "yyyy-MM-dd";
+static const char *QA_AXIS_DATE_FMT = "MMM yy";
+static const double QA_PI = 3.14159265358979323846;
+static const int QA_MAX_PEERS = 30;
+static const int QA_MIN_BARS = 60;           // fewer daily bars: no analysis
+static const double QA_TRADING_DAYS = 252.0;
+// Fourier / seasonality
+static const int QA_SPEC_PEAKS = 5;
+static const double QA_SPEC_MAX_FRAC = 1.0 / 3.0;  // longest period: n / 3
+static const double QA_ALPHA = 0.05;
+static const double QA_T_SIGNIF = 2.0;       // |t| for a solid bar
+static const int QA_MINUTES_PER_HOUR = 60;
+// Wavelet / jumps
+static const int QA_WAVE_LEVELS = 6;         // Haar scales 1 .. 32 days
+static const int QA_WAVE_EVENT_MIN_LEVEL = 1;  // level 0 (1d) = the jump test
+static const double QA_MAD_TO_SIGMA = 1.4826;  // median |x| -> sigma (normal)
+static const int QA_LM_WINDOW = 21;          // Lee-Mykland bipower window
+static const int QA_MAX_SHOCK_ROWS = 200;
+// Ito / GBM
+static const int QA_CONE_HISTORY = 126;      // bars left of the cone
+static const double QA_Z68 = 1.0;
+static const double QA_Z95 = 1.959964;
+static const double QA_EWMA_LAMBDA = 0.94;   // RiskMetrics daily decay
+struct QaHorizon {
+  const char *label;
+  int days;
+};
+static const QaHorizon QA_HORIZONS[] = {{"1D", 1},  {"1W", 5},   {"1M", 21},
+                                        {"3M", 63}, {"6M", 126}, {"1Y", 252}};
+static const int QA_DEFAULT_CONE = 3;        // index into QA_HORIZONS (3M)
+// PCA
+static const int QA_PCA_COLS = 3;            // loadings shown in the table
+static const int QA_PCA_MIN_DAYS = 40;       // common return days
+static const double QA_PCA_COVERAGE = 0.9;   // peer must cover 90% of the days
+static const int QA_JACOBI_SWEEPS = 100;
+static const double QA_JACOBI_EPS = 1e-12;
+static const int QA_PCA_MIN_K = 2;
+static const int QA_PCA_MAX_K = 5;
+static const int QA_PCA_CLOSEST = 5;         // names in the info line
+// Drawing
+static const int QA_PAD = 8;
+static const int QA_AXIS_W = 64;
+static const int QA_AXIS_H = 18;
+static const int QA_Y_TICKS = 5;
+static const int QA_X_TICKS = 5;
+static const int QA_MIN_H = 150;
+static const int QA_MARK_R = 4;
+static const int QA_DOT_R = 4;
+static const int QA_TARGET_R = 7;
+static const int QA_SCALO_ROW_H = 11;
+static const int QA_SMALL_FONT_PX = 9;
+static const double QA_SCALO_SAT = 4.0;      // |W| / sigma at full color
+static const int QA_SPAN_ALPHA = 45;
+static const int QA_CONE_ALPHA_68 = 70;
+static const int QA_CONE_ALPHA_95 = 35;
+static const int QA_WEAK_ALPHA = 90;         // bars with |t| < 2
+static const double QA_BAR_FRAC = 0.7;
+static const double QA_RANGE_PAD_FRAC = 0.1;
+static const int QA_TICKER_EDIT_W = 110;
+static const int QA_PEERS_EDIT_W = 460;
+static const QColor QA_GROUP_COLORS[] = {
+    QColor(66, 133, 244), QColor(219, 68, 55),  QColor(244, 160, 0),
+    QColor(15, 157, 88),  QColor(171, 71, 188), QColor(0, 172, 193),
+    QColor(255, 112, 67), QColor(158, 157, 36), QColor(92, 107, 192),
+    QColor(240, 98, 146)};
 #endif
 
 // Quality markers emitted by the collectors.
@@ -416,6 +556,27 @@ static const char *DIST_KEYS[DIST_SLOTS] = {"strongBuy", "buy", "hold", "sell",
                                             "strongSell"};
 static const char *DIST_SHORT[DIST_SLOTS] = {"SB", "B", "H", "S", "SS"};
 
+#ifdef WHITE_TEXT_ON_RED_GREEN
+static const QColor FILL_RED(0xea, 0x00, 0x17);    // #ea0017
+static const QColor FILL_GREEN(0x00, 0x94, 0x3e);  // #00943e
+static const QColor TEXT_ON_RED_GREEN(0xff, 0xff, 0xff);
+
+// Solid background for a theme color: the up / down colors (both themes)
+// become the fixed green / red fills, anything else is used as is.
+static QColor fillFor(const QColor &c) {
+  if (c.rgb() == COL_UP.rgb()) return FILL_GREEN;
+  if (c.rgb() == COL_DOWN.rgb()) return FILL_RED;
+  return c;
+}
+
+// Foreground for text on bg: white on the red / green fills, else fallback.
+static QColor textOn(const QColor &bg, const QColor &fallback) {
+  const QRgb c = bg.rgb();  // opaque, so alpha does not affect the match
+  if (c == FILL_RED.rgb() || c == FILL_GREEN.rgb()) return TEXT_ON_RED_GREEN;
+  return fallback;
+}
+#endif
+
 #ifdef LIGHT_THEME
 static const char *SETTINGS_THEME_KEY = "theme";
 static const char *THEME_DARK = "dark";
@@ -447,13 +608,21 @@ static const ThemePalette LIGHT_PALETTE = {
     QColor(236, 236, 232),  // bg
     QColor(255, 255, 255),  // panel
     QColor(244, 245, 248),  // alt
+#ifdef LIGHT_NEUTRAL_ACCENTS
+    QColor(225, 225, 225),  // bar
+#else
     QColor(255, 226, 184),  // bar
+#endif
     QColor(255, 255, 255),  // input
     QColor(232, 232, 230),  // button
     QColor(196, 214, 242),  // select
     QColor(200, 200, 206),  // grid
     QColor(176, 176, 182),  // scroll
+#ifdef LIGHT_NEUTRAL_ACCENTS
+    QColor(64, 64, 64),     // amber (neutral dark grey accent)
+#else
     QColor(178, 92, 0),     // amber
+#endif
     QColor(22, 22, 26),     // text
     QColor(108, 108, 112),  // dim
     QColor(0, 145, 72),     // up
@@ -1195,8 +1364,14 @@ protected:
       const int y = int(yOf(m_c.last()));
       const QRect tag(pr.right() + 1, y - fm.height() / 2,
                       CHART_AXIS_W - 2, fm.height());
+#ifdef WHITE_TEXT_ON_RED_GREEN
+      const QColor tagFill = fillFor(lineCol);
+      p.fillRect(tag, tagFill);
+      p.setPen(textOn(tagFill, COL_BLACK));
+#else
       p.fillRect(tag, lineCol);
       p.setPen(COL_BLACK);
+#endif
       p.drawText(tag.adjusted(PANEL_PAD, 0, 0, 0), ALIGN_TEXT,
                  fmtPrice(m_c.last()));
     }
@@ -1329,10 +1504,19 @@ protected:
       if (m_n[i] == 0) continue;
       const double w = double(width()) * m_n[i] / total;
       const QRectF seg(x, 0, w, DIST_BAR_H);
+#ifdef WHITE_TEXT_ON_RED_GREEN
+      const QColor segFill = fillFor(DIST_COLORS[i]);
+      p.fillRect(seg, segFill);
+#else
       p.fillRect(seg, DIST_COLORS[i]);
+#endif
       const QString num = QString::number(m_n[i]);
       if (textWidth(fm, num) + PANEL_PAD < w) {
+#ifdef WHITE_TEXT_ON_RED_GREEN
+        p.setPen(textOn(segFill, COL_BLACK));
+#else
         p.setPen(COL_BLACK);
+#endif
         p.drawText(seg, Qt::AlignCenter, num);
       }
       x += w;
@@ -2640,6 +2824,44 @@ public:
     return true;
   }
 
+#ifdef HEATMAP_ARCHIVE
+  // Forgets the % changes (back to live: tiles without a fresh quote go grey).
+  void clearChanges() {
+    for (HmTile &t : m_tiles) t.hasChg = false;
+  }
+
+  // Applies an archive frame {SYM: [price, changePercent, marketCap?]};
+  // returns the number of tiles it covers. Without an archived market cap
+  // the cap follows the price (same share count). Tiles not in the frame
+  // show no change.
+  int applyArchive(const QJsonObject &q) {
+    int got = 0;
+    for (HmTile &t : m_tiles) {
+      const QJsonArray a = q.value(t.sym).toArray();
+      t.hasChg = false;
+      if (a.isEmpty()) continue;
+      double price = 0, chg = 0, cap = 0;
+      const bool hasPrice = jnum(a.at(0), price) && price > 0;
+      if (jnum(a.at(1), chg)) {
+        t.chg = chg;
+        t.hasChg = true;
+      }
+      if (a.size() > 2 && jnum(a.at(2), cap) && cap > 0) {
+        t.cap = cap;
+        t.hasCap = true;
+      } else if (hasPrice && t.hasCap && t.hasPrice && t.price > 0) {
+        t.cap *= price / t.price;
+      }
+      if (hasPrice) {
+        t.price = price;
+        t.hasPrice = true;
+      }
+      ++got;
+    }
+    return got;
+  }
+#endif
+
   int tileCount() const { return m_tiles.size(); }
 
   QStringList symbols() const {
@@ -3379,6 +3601,9 @@ public:
     close->setToolTip("Back to the terminal (Esc)");
     h->addWidget(close);
     v->addWidget(bar);
+#ifdef HEATMAP_ARCHIVE
+    v->addWidget(buildTimeBar());
+#endif
 
     m_view = new HeatmapView;
     m_view->setToolTip(QString());
@@ -3432,6 +3657,12 @@ public:
     m_timer = new QTimer(this);
     m_timer->setInterval(HM_REFRESH_MS);
     QObject::connect(m_timer, &QTimer::timeout, this, [this]() {
+#ifdef HEATMAP_ARCHIVE
+      if (!isVisible()) return;
+      if (!m_archIndexAge.isValid() || m_archIndexAge.elapsed() >= HM_ARCHIVE_INDEX_MAX_AGE_MS)
+        refreshArchiveIndex();
+      if (m_archT != 0) return;  // a past frame does not change
+#endif
       if (isVisible() && !m_busy) load(false);
     });
     syncModeButtons();
@@ -3441,6 +3672,9 @@ public:
   void activate() {
     m_timer->start();
     m_view->setFocus();
+#ifdef HEATMAP_ARCHIVE
+    refreshArchiveIndex();
+#endif
     if (!m_busy) load(m_view->tileCount() == 0);
   }
   void deactivate() { m_timer->stop(); }
@@ -3553,6 +3787,21 @@ private:
   }
 
   void styleProgress() {
+#ifdef HM_PROGRESS_WHITE_TEXT
+    static const QColor PROGRESS_TEXT(0xff, 0xff, 0xff);
+    static const QColor PROGRESS_LIGHT_TROUGH(110, 110, 116);
+    static const int PROGRESS_LIGHT_LIMIT = 128;  // HSL lightness
+    const QColor trough = COL_INPUT.lightness() >= PROGRESS_LIGHT_LIMIT
+                              ? PROGRESS_LIGHT_TROUGH
+                              : COL_INPUT;
+    m_progress->setStyleSheet(
+        QString("QProgressBar { border: 1px solid %1; background-color: %2;"
+                " color: %3; text-align: center; }"
+                "QProgressBar::chunk { background-color: %4; }")
+            .arg(COL_GRID.name(), trough.name(), PROGRESS_TEXT.name(),
+                 COL_AMBER.name()));
+    return;
+#endif
     m_progress->setStyleSheet(
         QString("QProgressBar { border: 1px solid %1; background-color: %2;"
                 " color: %3; text-align: center; }"
@@ -3637,6 +3886,12 @@ private:
   }
 
   void fetchQuotes(int seq) {
+#ifdef HEATMAP_ARCHIVE
+    if (m_archT != 0) {
+      fetchArchiveFrame(seq);
+      return;
+    }
+#endif
     m_syms = m_view->symbols();
     m_qIdx = 0;
     m_qGot = 0;
@@ -3699,6 +3954,218 @@ private:
     setLabelColor(m_status, m_qFailed > 0 ? COL_WARN : COL_DIM);
   }
 
+#ifdef HEATMAP_ARCHIVE
+  // TIME bar: slider over the archived frames (right end = LIVE), the frame's
+  // label, LIVE button and the archive state (frames, backfill progress).
+  QWidget *buildTimeBar() {
+    QWidget *bar = new QWidget;
+    bar->setObjectName("panelBar");
+    QHBoxLayout *h = new QHBoxLayout(bar);
+    h->setContentsMargins(PANEL_PAD, 0, PANEL_PAD, PANEL_PAD);
+    h->setSpacing(PANEL_SPACING);
+    QLabel *lbl = new QLabel(HM_ARCHIVE_TIME_TEXT);
+    lbl->setObjectName("panelStatus");
+    h->addWidget(lbl);
+    m_timeSlider = new QSlider(Qt::Horizontal);
+    m_timeSlider->setMinimumWidth(HM_ARCHIVE_SLIDER_MIN_W);
+    m_timeSlider->setRange(0, 0);
+    m_timeSlider->setEnabled(false);
+    m_timeSlider->setPageStep(1);
+    m_timeSlider->setToolTip(QString("Go back in time: archived heatmaps (hourly for 14 days, then day "
+                                     "closes, after a year week closes). Right end = live.  %1 / %2: "
+                                     "previous / next frame")
+                                 .arg(HM_ARCHIVE_PREV_KEY, HM_ARCHIVE_NEXT_KEY));
+    h->addWidget(m_timeSlider, 1);
+    m_timeLabel = new QLabel(HM_ARCHIVE_LIVE_TEXT);
+    m_timeLabel->setObjectName("panelStatus");
+    m_timeLabel->setMinimumWidth(HM_ARCHIVE_LABEL_MIN_W);
+    h->addWidget(m_timeLabel);
+    m_liveBtn = new QPushButton(HM_ARCHIVE_LIVE_TEXT);
+    m_liveBtn->setCheckable(true);
+    m_liveBtn->setChecked(true);
+    m_liveBtn->setToolTip("Back to live quotes");
+    h->addWidget(m_liveBtn);
+    m_archStatus = new QLabel;
+    m_archStatus->setObjectName("panelStatus");
+    h->addWidget(m_archStatus);
+
+    m_archDebounce = new QTimer(this);
+    m_archDebounce->setSingleShot(true);
+    m_archDebounce->setInterval(HM_ARCHIVE_DEBOUNCE_MS);
+    QObject::connect(m_archDebounce, &QTimer::timeout, this, [this]() { applySlider(); });
+    QObject::connect(m_timeSlider, &QSlider::valueChanged, this, [this](int pos) {
+      updateTimeLabel(pos);
+      m_archDebounce->start();
+    });
+    QObject::connect(m_liveBtn, &QPushButton::clicked, this, [this]() { goLive(); });
+    QShortcut *prev = new QShortcut(QKeySequence(HM_ARCHIVE_PREV_KEY), this);
+    prev->setContext(Qt::WidgetWithChildrenShortcut);
+    QObject::connect(prev, &QShortcut::activated, this, [this]() { stepFrame(-1); });
+    QShortcut *next = new QShortcut(QKeySequence(HM_ARCHIVE_NEXT_KEY), this);
+    next->setContext(Qt::WidgetWithChildrenShortcut);
+    QObject::connect(next, &QShortcut::activated, this, [this]() { stepFrame(1); });
+    return bar;
+  }
+
+  int livePos() const { return m_frameTs.size(); }
+
+  void stepFrame(int d) {
+    if (m_frameTs.isEmpty()) return;
+    m_timeSlider->setValue(qBound(0, m_timeSlider->value() + d, livePos()));
+  }
+
+  void goLive() {
+    m_archDebounce->stop();
+    {
+      const QSignalBlocker block(m_timeSlider);
+      m_timeSlider->setValue(livePos());
+    }
+    updateTimeLabel(livePos());
+    applySlider();
+  }
+
+  // What the colors mean in a frame of this kind.
+  static QString kindHint(const QString &kind) {
+    if (kind == HM_ARCHIVE_KIND_WEEK) return "change over the week";
+    if (kind == HM_ARCHIVE_KIND_DAY || kind == HM_ARCHIVE_KIND_CLOSE) return "change of the day";
+    if (kind == HM_ARCHIVE_KIND_HOUR) return "change vs previous close";
+    return QString();
+  }
+
+  void updateTimeLabel(int pos) {
+    const bool live = pos >= livePos();
+    m_liveBtn->setChecked(live);
+    if (live) {
+      m_timeLabel->setText(HM_ARCHIVE_LIVE_TEXT);
+      setLabelColor(m_timeLabel, COL_DIM);
+      return;
+    }
+    m_timeLabel->setText(QString("%1  (%2)").arg(m_frameLabels.value(pos), kindHint(m_frameKinds.value(pos))));
+    setLabelColor(m_timeLabel, COL_AMBER);
+  }
+
+  // Slider settled: show that frame (or live quotes at the right end).
+  void applySlider() {
+    const int pos = m_timeSlider->value();
+    const qint64 t = pos < m_frameTs.size() ? m_frameTs.at(pos) : 0;
+    if (t == m_archT) return;
+    m_archT = t;
+    if (t == 0) m_view->clearChanges();
+    if (m_view->tileCount() > 0) load(false);
+    else if (!m_busy) load(true);
+  }
+
+  // GET /api/v2/heatmap-archive: frame list + archive state.
+  void refreshArchiveIndex() {
+    if (m_archIndexBusy) return;
+    m_archIndexBusy = true;
+    m_api->getJson(ROUTE_HEATMAP_ARCHIVE, QUrlQuery(),
+                   [this](int st, const QJsonObject &o, const QString &err) {
+      m_archIndexBusy = false;
+      m_archIndexAge.start();
+      const QString e = bodyError(st, o, err);
+      if (!e.isEmpty()) {
+        m_archStatus->setText("archive unavailable");
+        m_archStatus->setToolTip(e);
+        setLabelColor(m_archStatus, COL_WARN);
+        return;
+      }
+      m_frameTs.clear();
+      m_frameLabels.clear();
+      m_frameKinds.clear();
+      for (const QJsonValue &v : o.value("frames").toArray()) {
+        const QJsonObject f = v.toObject();
+        double t = 0;
+        if (!jnum(f.value("t"), t) || t <= 0) continue;
+        m_frameTs << static_cast<qint64>(t);
+        m_frameLabels << jstr(f, "label");
+        m_frameKinds << jstr(f, "kind");
+      }
+      showArchiveState(o.value("status").toObject());
+      syncSlider();
+    });
+  }
+
+  void showArchiveState(const QJsonObject &st) {
+    const QJsonObject snap = st.value("snapshot").toObject();
+    const QJsonObject bf = st.value("backfill").toObject();
+    QString text = QString("%1 frames").arg(m_frameTs.size());
+    if (bf.value("active").toBool())
+      text += QString("  backfill: %1 tickers left").arg(bf.value("pending").toInt());
+    if (snap.value("busy").toBool()) text += "  snapshot running";
+    QStringList tip;
+    if (!snap.value("enabled").toBool(true)) tip << "Hourly snapshots: disabled";
+    if (!jstr(snap, "lastFrame").isEmpty())
+      tip << QString("Last snapshot: %1 (%2 quotes)").arg(jstr(snap, "lastFrame")).arg(snap.value("lastQuotes").toInt());
+    if (!jstr(snap, "nextLabel").isEmpty()) tip << "Next snapshot: " + jstr(snap, "nextLabel");
+    tip << QString("Backfill: %1 tickers done, %2 left").arg(bf.value("done").toInt()).arg(bf.value("pending").toInt());
+    const QString snapErr = jstr(snap, "error");
+    const QString bfErr = jstr(bf, "error");
+    if (!snapErr.isEmpty()) tip << "Snapshot error: " + snapErr;
+    if (!bfErr.isEmpty()) tip << "Backfill error: " + bfErr;
+    if (!jstr(bf, "pausedUntil").isEmpty()) tip << "Yahoo rate limit pause until " + jstr(bf, "pausedUntil");
+    m_archStatus->setText(text);
+    m_archStatus->setToolTip(tip.join("\n"));
+    setLabelColor(m_archStatus, snapErr.isEmpty() && bfErr.isEmpty() ? COL_DIM : COL_WARN);
+  }
+
+  // New frame list: keep the shown frame (or live) selected.
+  void syncSlider() {
+    int pos = livePos();
+    bool lost = false;
+    if (m_archT != 0) {
+      const int i = m_frameTs.indexOf(m_archT);
+      if (i >= 0) pos = i;
+      else lost = true;  // compacted away: back to live
+    }
+    {
+      const QSignalBlocker block(m_timeSlider);
+      m_timeSlider->setRange(0, livePos());
+      m_timeSlider->setValue(pos);
+      m_timeSlider->setEnabled(!m_frameTs.isEmpty());
+    }
+    updateTimeLabel(pos);
+    if (lost) applySlider();
+  }
+
+  // Fetches the selected archive frame for the tiles on the map.
+  void fetchArchiveFrame(int seq) {
+    m_progress->setVisible(false);
+    setPanelBusy(m_status, "Loading archived heatmap\xe2\x80\xa6");
+    QUrlQuery q;
+    q.addQueryItem("t", QString::number(m_archT));
+#ifdef HEATMAP_CLUSTERS
+    if (HM_CLUSTERS[m_clusterIdx].kind == HmClusterSp500) q.addQueryItem("index", "sp500");
+#else
+    q.addQueryItem("index", "sp500");
+#endif
+    const qint64 want = m_archT;
+    m_api->getJson(ROUTE_HEATMAP_ARCHIVE, q,
+                   [this, seq, want](int st, const QJsonObject &o, const QString &err) {
+      if (seq != m_seq || want != m_archT) return;
+      m_busy = false;
+      const QString e = bodyError(st, o, err);
+      if (!e.isEmpty()) {
+        setPanelError(m_status, "Archive: " + e);
+        return;
+      }
+      const int got = m_view->applyArchive(o.value("q").toObject());
+      m_view->relayout();
+      int up = 0, down = 0, quoted = 0;
+      m_view->counts(up, down, quoted);
+      QString text = QString("ARCHIVE  %1 stocks  \xe2\x96\xb2%2  \xe2\x96\xbc%3")
+                         .arg(m_view->tileCount())
+                         .arg(up)
+                         .arg(down);
+      const int missing = m_view->tileCount() - got;
+      if (missing > 0) text += QString("  (%1 not archived)").arg(missing);
+      m_status->setText(text);
+      m_status->setToolTip(jstr(o, "label"));
+      setLabelColor(m_status, COL_AMBER);
+    });
+  }
+#endif
+
   Api *m_api;
   HeatmapView *m_view = nullptr;
   QPushButton *m_capBtn = nullptr;
@@ -3713,6 +4180,19 @@ private:
   int m_qGot = 0;
   int m_qFailed = 0;
   QString m_qLastErr;
+#ifdef HEATMAP_ARCHIVE
+  QSlider *m_timeSlider = nullptr;
+  QLabel *m_timeLabel = nullptr;
+  QPushButton *m_liveBtn = nullptr;
+  QLabel *m_archStatus = nullptr;
+  QTimer *m_archDebounce = nullptr;
+  QVector<qint64> m_frameTs;  // archived frames, oldest first
+  QStringList m_frameLabels;
+  QStringList m_frameKinds;
+  qint64 m_archT = 0;  // shown frame (0 = live)
+  bool m_archIndexBusy = false;
+  QElapsedTimer m_archIndexAge;
+#endif
 #ifdef HEATMAP_CLUSTERS
   QComboBox *m_clusterBox = nullptr;
   int m_clusterIdx = HM_CLUSTER_DEFAULT;
@@ -3721,6 +4201,1754 @@ private:
   bool m_haveAll = false;
   QElapsedTimer m_allAge;
 #endif
+};
+#endif
+
+#ifdef QUANT_ANALYSIS
+// ---------------------------------------------------------------------------
+// Quant analysis: math. Everything works on daily log returns
+// r[k] = ln(c[k+1] / c[k]); r[k] belongs to bar k + 1.
+// ---------------------------------------------------------------------------
+
+struct QaSeries {
+  QString symbol;
+  QString err;
+  QVector<qint64> t;  // bar start, ms since the epoch
+  QVector<double> o;  // on the scale of c
+  QVector<double> c;  // dividend / split adjusted when the body has adjClose
+};
+
+static QTimeZone qaTz() {
+  static const QTimeZone tz = QTimeZone(QByteArray(QA_EXCHANGE_TZ));
+  return tz.isValid() ? tz : QTimeZone::systemTimeZone();
+}
+
+static QDateTime qaTime(qint64 ms) {
+  return QDateTime::fromMSecsSinceEpoch(ms, qaTz());
+}
+
+static QString qaDateStr(qint64 ms, const char *fmt) {
+  return qaTime(ms).date().toString(QString::fromLatin1(fmt));
+}
+
+static QaSeries qaSeries(const QString &sym, const QString &err,
+                         const QJsonObject &body) {
+  QaSeries s;
+  s.symbol = sym;
+  s.err = err;
+  if (!err.isEmpty()) return s;
+  const QJsonArray ts = body.value("timestamps").toArray();
+  const QVector<double> close = jarr(body.value("close"));
+  const QVector<double> adj = jarr(body.value("adjClose"));
+  const QVector<double> open = jarr(body.value("open"));
+  const bool useAdj = adj.size() == close.size();
+  const int n = qMin(ts.size(), close.size());
+  for (int i = 0; i < n; ++i) {
+    const double raw = close[i];
+    const double c = useAdj ? adj[i] : raw;
+    if (!(raw > 0) || !(c > 0) || !std::isfinite(c)) continue;
+    const double t = ts[i].toDouble();
+    s.t.append(qint64(t >= MS_TIMESTAMP_MIN ? t : t * MS_PER_SEC));
+    const double o = i < open.size() && open[i] > 0 ? open[i] : raw;
+    s.o.append(o * c / raw);
+    s.c.append(c);
+  }
+  if (s.c.isEmpty()) s.err = "no bars";
+  return s;
+}
+
+static QVector<double> qaLogReturns(const QVector<double> &c) {
+  QVector<double> r;
+  if (c.size() < 2) return r;
+  r.reserve(c.size() - 1);
+  for (int i = 1; i < c.size(); ++i) r.append(std::log(c[i] / c[i - 1]));
+  return r;
+}
+
+static double qaMean(const QVector<double> &x) {
+  if (x.isEmpty()) return 0;
+  double s = 0;
+  for (double v : x) s += v;
+  return s / x.size();
+}
+
+static double qaStd(const QVector<double> &x) {
+  if (x.size() < 2) return 0;
+  const double m = qaMean(x);
+  double s = 0;
+  for (double v : x) s += (v - m) * (v - m);
+  return std::sqrt(s / (x.size() - 1));
+}
+
+static double qaMedian(QVector<double> v) {
+  if (v.isEmpty()) return 0;
+  const int mid = v.size() / 2;
+  std::nth_element(v.begin(), v.begin() + mid, v.end());
+  return v[mid];
+}
+
+static double qaNormCdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.0)); }
+
+// ---- Fourier: periodogram of the returns ----------------------------------
+
+struct QaSpectrum {
+  QVector<double> period;  // days, longest first
+  QVector<double> power;   // normalized: mean 1 (white noise ~ Exp(1))
+  QVector<int> peaks;      // indices, strongest first
+  double thrPoint = 0;     // 95% level of a single white-noise ordinate
+  double thrFamily = 0;    // 95% level over all ordinates (Bonferroni)
+  int n = 0;
+};
+
+static QaSpectrum qaPeriodogram(const QVector<double> &r) {
+  QaSpectrum s;
+  const int n = r.size();
+  s.n = n;
+  if (n < QA_MIN_BARS) return s;
+  const double mu = qaMean(r);
+  QVector<double> x(n);
+  for (int i = 0; i < n; ++i) {
+    const double w = 0.5 - 0.5 * std::cos(2.0 * QA_PI * i / (n - 1));  // Hann
+    x[i] = (r[i] - mu) * w;
+  }
+  const double maxPeriod = n * QA_SPEC_MAX_FRAC;
+  double sum = 0;
+  for (int k = 1; k <= n / 2; ++k) {
+    const double period = double(n) / k;
+    if (period > maxPeriod) continue;  // too few full cycles in the sample
+    const double step = 2.0 * QA_PI * k / n;
+    double re = 0, im = 0;
+    for (int i = 0; i < n; ++i) {
+      re += x[i] * std::cos(step * i);
+      im -= x[i] * std::sin(step * i);
+    }
+    const double pw = re * re + im * im;
+    s.period.append(period);
+    s.power.append(pw);
+    sum += pw;
+  }
+  const int m = s.power.size();
+  if (m == 0 || sum <= 0) return s;
+  const double mean = sum / m;
+  for (double &v : s.power) v /= mean;
+  s.thrPoint = -std::log(QA_ALPHA);
+  s.thrFamily = -std::log(QA_ALPHA / m);
+  QVector<int> loc;
+  for (int i = 0; i < m; ++i) {
+    const bool l = i == 0 || s.power[i] >= s.power[i - 1];
+    const bool rr = i == m - 1 || s.power[i] >= s.power[i + 1];
+    if (l && rr) loc.append(i);
+  }
+  std::sort(loc.begin(), loc.end(),
+            [&s](int a, int b) { return s.power[a] > s.power[b]; });
+  for (int i = 0; i < loc.size() && i < QA_SPEC_PEAKS; ++i) s.peaks.append(loc[i]);
+  return s;
+}
+
+// ---- Seasonality profiles -------------------------------------------------
+
+struct QaProfile {
+  QStringList labels;
+  QVector<double> mean;   // mean log return per bucket, %
+  QVector<double> tstat;  // t statistic of the mean
+  QVector<int> count;
+};
+
+struct QaAcc {
+  double s = 0, s2 = 0;
+  int n = 0;
+  void add(double v) {
+    s += v;
+    s2 += v * v;
+    ++n;
+  }
+};
+
+static void qaPush(QaProfile &p, const QString &label, const QaAcc &a) {
+  const double m = a.n ? a.s / a.n : 0;
+  double sd = 0;
+  if (a.n > 1) sd = std::sqrt(qMax(0.0, (a.s2 - a.n * m * m) / (a.n - 1)));
+  p.labels << label;
+  p.mean << m * PCT_SCALE;
+  p.tstat << (sd > 0 ? m / (sd / std::sqrt(double(a.n))) : 0.0);
+  p.count << a.n;
+}
+
+enum QaProfileKind { QA_PROF_HOUR, QA_PROF_DOW, QA_PROF_MONTH, QA_PROF_QMONTH };
+
+static const char *QA_DOW_NAMES[] = {"MON", "TUE", "WED", "THU", "FRI"};
+static const char *QA_MONTH_NAMES[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                                       "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+static const char *QA_QMONTH_NAMES[] = {"1ST MONTH", "2ND MONTH", "3RD MONTH"};
+static const int QA_DOW_COUNT = COUNT_OF(QA_DOW_NAMES);
+static const int QA_MONTH_COUNT = COUNT_OF(QA_MONTH_NAMES);
+static const int QA_QMONTH_COUNT = COUNT_OF(QA_QMONTH_NAMES);
+static const char *QA_GAP_LABEL = "GAP";
+
+// Daily buckets: weekday, month or month of the quarter of each return.
+static QaProfile qaDailyProfile(const QaSeries &s, QaProfileKind kind) {
+  QaProfile p;
+  const int buckets = kind == QA_PROF_DOW     ? QA_DOW_COUNT
+                      : kind == QA_PROF_MONTH ? QA_MONTH_COUNT
+                                              : QA_QMONTH_COUNT;
+  QVector<QaAcc> acc(buckets);
+  for (int i = 1; i < s.c.size(); ++i) {
+    const QDate d = qaTime(s.t[i]).date();
+    int b = -1;
+    if (kind == QA_PROF_DOW) b = d.dayOfWeek() - 1;  // Mon = 0, weekend > 4
+    else if (kind == QA_PROF_MONTH) b = d.month() - 1;
+    else b = (d.month() - 1) % QA_QMONTH_COUNT;
+    if (b < 0 || b >= buckets) continue;
+    acc[b].add(std::log(s.c[i] / s.c[i - 1]));
+  }
+  const char *const *names = QA_QMONTH_NAMES;
+  if (kind == QA_PROF_DOW) names = QA_DOW_NAMES;
+  else if (kind == QA_PROF_MONTH) names = QA_MONTH_NAMES;
+  for (int b = 0; b < buckets; ++b) qaPush(p, QString::fromLatin1(names[b]), acc[b]);
+  return p;
+}
+
+// Intraday buckets (exchange time): the overnight gap (open vs previous
+// close) and every bar's return by its start time.
+static QaProfile qaHourProfile(const QaSeries &s) {
+  QaProfile p;
+  QaAcc gap;
+  QMap<int, QaAcc> byMin;
+  for (int i = 1; i < s.c.size(); ++i) {
+    const QDateTime a = qaTime(s.t[i - 1]), b = qaTime(s.t[i]);
+    const int minute = b.time().hour() * QA_MINUTES_PER_HOUR + b.time().minute();
+    if (a.date() != b.date()) {
+      gap.add(std::log(s.o[i] / s.c[i - 1]));
+      byMin[minute].add(std::log(s.c[i] / s.o[i]));
+    } else {
+      byMin[minute].add(std::log(s.c[i] / s.c[i - 1]));
+    }
+  }
+  if (gap.n == 0) return p;
+  qaPush(p, QA_GAP_LABEL, gap);
+  for (auto it = byMin.constBegin(); it != byMin.constEnd(); ++it) {
+    const QString lbl = QString("%1:%2")
+                            .arg(it.key() / QA_MINUTES_PER_HOUR, 2, 10, QChar('0'))
+                            .arg(it.key() % QA_MINUTES_PER_HOUR, 2, 10, QChar('0'));
+    qaPush(p, lbl, it.value());
+  }
+  return p;
+}
+
+// ---- Wavelets: causal Haar MODWT ------------------------------------------
+
+struct QaWavelet {
+  QVector<QVector<double>> z;  // [level][k]: W / sigma_level (0: undefined)
+  QVector<double> sigma;       // robust scale of each level
+  double thr = 0;              // universal threshold sqrt(2 ln n)
+};
+
+// Level j (scale s = 2^j days) at return k compares the mean return of the
+// last s days with the s days before: W = (sum recent - sum previous) / 2s.
+// Only past data is used, so a shock is located where it happened.
+static QaWavelet qaHaarModwt(const QVector<double> &r) {
+  QaWavelet w;
+  const int n = r.size();
+  if (n < QA_MIN_BARS) return w;
+  QVector<double> pre(n + 1, 0.0);
+  for (int i = 0; i < n; ++i) pre[i + 1] = pre[i] + r[i];
+  for (int j = 0; j < QA_WAVE_LEVELS; ++j) {
+    const int s = 1 << j;
+    if (2 * s > n / 2) break;
+    QVector<double> d(n, 0.0);
+    QVector<double> mag;
+    for (int k = 2 * s - 1; k < n; ++k) {
+      const double recent = pre[k + 1] - pre[k + 1 - s];
+      const double prev = pre[k + 1 - s] - pre[k + 1 - 2 * s];
+      d[k] = (recent - prev) / (2.0 * s);
+      mag.append(std::fabs(d[k]));
+    }
+    const double sigma = qaMedian(mag) * QA_MAD_TO_SIGMA;
+    if (sigma > 0) {
+      for (int k = 2 * s - 1; k < n; ++k) d[k] /= sigma;
+    }
+    w.z.append(d);
+    w.sigma.append(sigma);
+  }
+  w.thr = std::sqrt(2.0 * std::log(double(n)));
+  return w;
+}
+
+struct QaShock {
+  int bar = 0;       // last bar of the move
+  int startBar = 0;  // bar before the move (price reference)
+  int level = 0;     // 0 = single-day jump test
+  double move = 0;   // simple return over the move
+  double score = 0;  // |L| (jump) or |W| / sigma (wavelet)
+  bool jump = false;
+};
+
+// Multi-day shocks: runs above the universal threshold per level >= 1; the
+// peak of each run is reported with the move over its last s days.
+static QVector<QaShock> qaWaveShocks(const QaWavelet &w, const QVector<double> &r) {
+  QVector<QaShock> out;
+  QVector<double> pre(r.size() + 1, 0.0);
+  for (int i = 0; i < r.size(); ++i) pre[i + 1] = pre[i] + r[i];
+  for (int j = QA_WAVE_EVENT_MIN_LEVEL; j < w.z.size(); ++j) {
+    const int s = 1 << j;
+    const QVector<double> &z = w.z[j];
+    int k = 0;
+    while (k < z.size()) {
+      if (std::fabs(z[k]) <= w.thr) {
+        ++k;
+        continue;
+      }
+      int peak = k;
+      while (k < z.size() && std::fabs(z[k]) > w.thr) {
+        if (std::fabs(z[k]) > std::fabs(z[peak])) peak = k;
+        ++k;
+      }
+      QaShock sh;
+      sh.level = j;
+      sh.bar = peak + 1;
+      sh.startBar = qMax(0, peak + 1 - s);
+      sh.move = std::exp(pre[peak + 1] - pre[peak + 1 - s]) - 1.0;
+      sh.score = std::fabs(z[peak]);
+      out.append(sh);
+    }
+  }
+  return out;
+}
+
+// ---- Jumps: Lee-Mykland (2008) test on trailing bipower volatility ---------
+
+static QVector<QaShock> qaLeeMykland(const QVector<double> &r) {
+  QVector<QaShock> out;
+  const int n = r.size();
+  const int K = QA_LM_WINDOW;
+  if (n <= K) return out;
+  const double c = std::sqrt(2.0 / QA_PI);
+  const double ln = std::log(double(n));
+  const double root = std::sqrt(2.0 * ln);
+  const double Cn = root / c - (std::log(QA_PI) + std::log(ln)) / (2.0 * c * root);
+  const double Sn = 1.0 / (c * root);
+  const double beta = -std::log(-std::log(1.0 - QA_ALPHA));
+  for (int t = K; t < n; ++t) {
+    double bv = 0;
+    for (int j = t - K + 2; j <= t - 1; ++j) bv += std::fabs(r[j]) * std::fabs(r[j - 1]);
+    bv /= (K - 2);
+    if (bv <= 0) continue;
+    const double L = r[t] / std::sqrt(bv);
+    if ((std::fabs(L) - Cn) / Sn <= beta) continue;
+    QaShock sh;
+    sh.jump = true;
+    sh.bar = t + 1;
+    sh.startBar = t;
+    sh.move = std::exp(r[t]) - 1.0;
+    sh.score = std::fabs(L);
+    out.append(sh);
+  }
+  return out;
+}
+
+// Merton jump-diffusion: d ln S = (nu) dt + sigma dW + J dN, N ~ Poisson(lambda).
+struct QaJumpModel {
+  int jumps = 0;
+  double lambda = 0;   // jumps per year
+  double muJ = 0;      // mean jump (log)
+  double sdJ = 0;      // jump dispersion (log)
+  double sigmaD = 0;   // diffusion vol, annualized
+  double nuD = 0;      // diffusion drift of ln S, annualized
+  double jumpShare = 0;  // jump share of the total variance
+};
+
+static QaJumpModel qaJumpModel(const QVector<double> &r, const QVector<QaShock> &jumps) {
+  QaJumpModel m;
+  QSet<int> at;
+  QVector<double> jr;
+  for (const QaShock &s : jumps) {
+    at.insert(s.bar - 1);
+    jr.append(std::log(1.0 + s.move));
+  }
+  QVector<double> diff;
+  for (int k = 0; k < r.size(); ++k) {
+    if (!at.contains(k)) diff.append(r[k]);
+  }
+  const double years = r.size() / QA_TRADING_DAYS;
+  m.jumps = jr.size();
+  m.lambda = years > 0 ? m.jumps / years : 0;
+  m.muJ = qaMean(jr);
+  m.sdJ = qaStd(jr);
+  m.sigmaD = qaStd(diff) * std::sqrt(QA_TRADING_DAYS);
+  m.nuD = qaMean(diff) * QA_TRADING_DAYS;
+  const double jv = m.lambda * (m.muJ * m.muJ + m.sdJ * m.sdJ);
+  const double tot = m.sigmaD * m.sigmaD + jv;
+  m.jumpShare = tot > 0 ? jv / tot : 0;
+  return m;
+}
+
+// ---- Ito / GBM ------------------------------------------------------------
+// dS = mu S dt + sigma S dW  =>  (Ito) d ln S = (mu - sigma^2 / 2) dt + sigma dW,
+// so ln S_t ~ N(ln S0 + nu t, sigma^2 t) with nu = mu - sigma^2 / 2.
+
+struct QaGbm {
+  double s0 = 0;
+  double nuHist = 0;     // daily drift of ln S
+  double sigmaHist = 0;  // daily vol
+  double sigmaEwma = 0;  // daily vol, RiskMetrics EWMA
+};
+
+static QaGbm qaGbm(const QVector<double> &c, const QVector<double> &r) {
+  QaGbm g;
+  if (c.isEmpty()) return g;
+  g.s0 = c.last();
+  g.nuHist = qaMean(r);
+  g.sigmaHist = qaStd(r);
+  double var = r.isEmpty() ? 0 : r[0] * r[0];
+  for (double v : r) var = QA_EWMA_LAMBDA * var + (1.0 - QA_EWMA_LAMBDA) * v * v;
+  g.sigmaEwma = std::sqrt(var);
+  return g;
+}
+
+static double qaGbmQuantile(double s0, double nu, double sigma, double h, double z) {
+  return s0 * std::exp(nu * h + z * sigma * std::sqrt(h));
+}
+
+// Share of the historic h-day log moves inside nu h +- z sigma sqrt(h).
+static double qaCoverage(const QVector<double> &c, double nu, double sigma, int h, double z) {
+  int in = 0, all = 0;
+  const double half = z * sigma * std::sqrt(double(h));
+  for (int t = 0; t + h < c.size(); ++t) {
+    const double x = std::log(c[t + h] / c[t]) - nu * h;
+    ++all;
+    if (std::fabs(x) <= half) ++in;
+  }
+  return all ? double(in) / all : -1.0;
+}
+
+// ---- PCA ------------------------------------------------------------------
+
+typedef QVector<QVector<double>> QaMatrix;
+
+// Cyclic Jacobi eigen decomposition of a symmetric matrix; eigenvalues in
+// descending order, eigenvectors as the columns of vec.
+static void qaJacobi(QaMatrix a, QVector<double> &eig, QaMatrix &vec) {
+  const int n = a.size();
+  QaMatrix v(n, QVector<double>(n, 0.0));
+  for (int i = 0; i < n; ++i) v[i][i] = 1.0;
+  for (int sweep = 0; sweep < QA_JACOBI_SWEEPS; ++sweep) {
+    double off = 0;
+    for (int p = 0; p < n; ++p)
+      for (int q = p + 1; q < n; ++q) off += a[p][q] * a[p][q];
+    if (off < QA_JACOBI_EPS) break;
+    for (int p = 0; p < n; ++p) {
+      for (int q = p + 1; q < n; ++q) {
+        if (std::fabs(a[p][q]) < QA_JACOBI_EPS * QA_JACOBI_EPS) continue;
+        const double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+        const double t = (theta >= 0 ? 1.0 : -1.0) /
+                         (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+        const double cs = 1.0 / std::sqrt(t * t + 1.0), sn = t * cs;
+        for (int k = 0; k < n; ++k) {  // A J
+          const double akp = a[k][p], akq = a[k][q];
+          a[k][p] = cs * akp - sn * akq;
+          a[k][q] = sn * akp + cs * akq;
+        }
+        for (int k = 0; k < n; ++k) {  // J^T (A J)
+          const double apk = a[p][k], aqk = a[q][k];
+          a[p][k] = cs * apk - sn * aqk;
+          a[q][k] = sn * apk + cs * aqk;
+        }
+        for (int k = 0; k < n; ++k) {  // V J
+          const double vkp = v[k][p], vkq = v[k][q];
+          v[k][p] = cs * vkp - sn * vkq;
+          v[k][q] = sn * vkp + cs * vkq;
+        }
+      }
+    }
+  }
+  QVector<int> order(n);
+  for (int i = 0; i < n; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&a](int x, int y) { return a[x][x] > a[y][y]; });
+  eig.resize(n);
+  vec = QaMatrix(n, QVector<double>(n, 0.0));
+  for (int j = 0; j < n; ++j) {
+    eig[j] = a[order[j]][order[j]];
+    double sum = 0;
+    for (int i = 0; i < n; ++i) sum += v[i][order[j]];
+    const double sign = sum < 0 ? -1.0 : 1.0;  // PCs point "with the market"
+    for (int i = 0; i < n; ++i) vec[i][j] = sign * v[i][order[j]];
+  }
+}
+
+struct QaPca {
+  QStringList syms;      // syms[0] = the analysed ticker
+  QVector<double> eig;   // descending; sum = number of stocks
+  QaMatrix load;         // [stock][pc] = corr(stock returns, pc)
+  QVector<double> corr;  // correlation with the analysed ticker
+  QVector<double> sim;   // cosine of the loadings over the top k PCs
+  QVector<int> group;    // dominant factor beyond PC1: +-(pc index + 1)
+  int k = 0;
+  int days = 0;
+  QStringList dropped;
+  QString err;
+};
+
+static qint64 qaDay(qint64 ms) { return qaTime(ms).date().toJulianDay(); }
+
+static QaPca qaPca(const QaSeries &target, const QVector<QaSeries> &peers) {
+  QaPca out;
+  QVector<qint64> days;
+  QVector<QHash<qint64, double>> maps;
+  auto dayMap = [](const QaSeries &s) {
+    QHash<qint64, double> m;
+    for (int i = 0; i < s.c.size(); ++i) m.insert(qaDay(s.t[i]), s.c[i]);
+    return m;
+  };
+  maps.append(dayMap(target));
+  out.syms << target.symbol;
+  for (int i = 0; i < target.t.size(); ++i) {
+    const qint64 d = qaDay(target.t[i]);
+    if (days.isEmpty() || days.last() != d) days.append(d);
+  }
+  for (const QaSeries &p : peers) {
+    if (!p.err.isEmpty()) {
+      out.dropped << QString("%1 (%2)").arg(p.symbol, elide(p.err));
+      continue;
+    }
+    const QHash<qint64, double> m = dayMap(p);
+    int hit = 0;
+    for (qint64 d : days) hit += m.contains(d) ? 1 : 0;
+    if (hit < days.size() * QA_PCA_COVERAGE) {
+      out.dropped << QString("%1 (short history)").arg(p.symbol);
+      continue;
+    }
+    maps.append(m);
+    out.syms << p.symbol;
+  }
+  const int N = out.syms.size();
+  const int minStocks = 3;
+  if (N < minStocks) {
+    out.err = "need at least 2 peers with data";
+    return out;
+  }
+  QVector<qint64> common;
+  for (qint64 d : days) {
+    bool all = true;
+    for (const QHash<qint64, double> &m : maps) all = all && m.contains(d);
+    if (all) common.append(d);
+  }
+  const int T = common.size() - 1;
+  out.days = qMax(0, T);
+  if (T < QA_PCA_MIN_DAYS) {
+    out.err = QString("only %1 common days").arg(out.days);
+    return out;
+  }
+  QaMatrix z(T, QVector<double>(N, 0.0));  // standardized returns
+  for (int i = 0; i < N; ++i) {
+    QVector<double> col(T);
+    for (int t = 0; t < T; ++t)
+      col[t] = std::log(maps[i].value(common[t + 1]) / maps[i].value(common[t]));
+    const double m = qaMean(col), sd = qaStd(col);
+    for (int t = 0; t < T; ++t) z[t][i] = sd > 0 ? (col[t] - m) / sd : 0.0;
+  }
+  QaMatrix corr(N, QVector<double>(N, 0.0));
+  for (int i = 0; i < N; ++i) {
+    for (int j = i; j < N; ++j) {
+      double s = 0;
+      for (int t = 0; t < T; ++t) s += z[t][i] * z[t][j];
+      corr[i][j] = corr[j][i] = s / (T - 1);
+    }
+  }
+  QaMatrix vec;
+  qaJacobi(corr, out.eig, vec);
+  out.load = QaMatrix(N, QVector<double>(N, 0.0));
+  for (int i = 0; i < N; ++i)
+    for (int j = 0; j < N; ++j) out.load[i][j] = vec[i][j] * std::sqrt(qMax(0.0, out.eig[j]));
+  int k = 0;
+  for (double e : out.eig) k += e > 1.0 ? 1 : 0;  // Kaiser criterion
+  out.k = qBound(QA_PCA_MIN_K, k, qMin(QA_PCA_MAX_K, N));
+  for (int i = 0; i < N; ++i) {
+    double dot = 0, na = 0, nb = 0;
+    for (int j = 0; j < out.k; ++j) {
+      dot += out.load[i][j] * out.load[0][j];
+      na += out.load[i][j] * out.load[i][j];
+      nb += out.load[0][j] * out.load[0][j];
+    }
+    out.sim.append(na > 0 && nb > 0 ? dot / std::sqrt(na * nb) : 0.0);
+    out.corr.append(corr[i][0]);
+    int best = 1;
+    for (int j = 2; j < out.k; ++j) {
+      if (std::fabs(out.load[i][j]) > std::fabs(out.load[i][best])) best = j;
+    }
+    out.group.append(out.load[i][best] >= 0 ? best + 1 : -(best + 1));
+  }
+  return out;
+}
+
+static QString qaGroupName(int g) {
+  return QString("PC%1%2").arg(std::abs(g)).arg(QChar(g >= 0 ? '+' : '-'));
+}
+
+static QColor qaGroupColor(int g) {
+  const int idx = (std::abs(g) - 2) * 2 + (g < 0 ? 1 : 0);
+  return QA_GROUP_COLORS[qMax(0, idx) % COUNT_OF(QA_GROUP_COLORS)];
+}
+
+// ---------------------------------------------------------------------------
+// Quant analysis: plots
+// ---------------------------------------------------------------------------
+
+static const char *QA_MID_DOT = " \xc2\xb7 ";
+
+// Horizontal grid + right-aligned value labels left of the plot.
+static void qaGridY(QPainter &p, const QRectF &plot, double lo, double hi,
+                    int decimals, const QString &suffix) {
+  if (!(hi > lo)) return;
+  const QFontMetrics fm(p.font());
+  const double step = niceStep((hi - lo) / QA_Y_TICKS);
+  const double tiny = step * 1e-6;
+  for (double v = std::ceil(lo / step) * step; v <= hi + tiny; v += step) {
+    const double y = plot.bottom() - (v - lo) / (hi - lo) * plot.height();
+    p.setPen(COL_GRID);
+    p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
+    p.setPen(COL_DIM);
+    p.drawText(QRectF(0, y - fm.height() / 2.0, plot.left() - QA_PAD / 2.0, fm.height()),
+               ALIGN_NUM, fmtNum(std::fabs(v) < tiny ? 0.0 : v, decimals) + suffix);
+  }
+}
+
+// Label centered under x, kept inside [0, maxW].
+static void qaXLabel(QPainter &p, const QRectF &plot, double x, const QString &s,
+                     double maxW) {
+  const QFontMetrics fm(p.font());
+  const int w = textWidth(fm, s);
+  QRectF r(x - w / 2.0, plot.bottom() + 2, w, QA_AXIS_H);
+  if (r.left() < 0) r.moveLeft(0);
+  if (r.right() > maxW) r.moveRight(maxW);
+  p.setPen(COL_DIM);
+  p.drawText(r, Qt::AlignHCenter | Qt::AlignTop, s);
+}
+
+static void qaHLine(QPainter &p, const QRectF &plot, double y, const QColor &c,
+                    Qt::PenStyle style) {
+  QPen pen(c);
+  pen.setStyle(style);
+  p.setPen(pen);
+  p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
+}
+
+// Base: message / legend line / plot rect, hover tool tips.
+class QaPlot : public QWidget {
+public:
+  QaPlot() : m_msg(QString::fromLatin1(NOT_AVAILABLE)) {
+    setMinimumHeight(QA_MIN_H);
+    setAttribute(Qt::WA_OpaquePaintEvent, true);
+    setMouseTracking(true);
+  }
+  virtual ~QaPlot() {}
+
+  void setMessage(const QString &m) {
+    m_msg = m;
+    update();
+  }
+
+protected:
+  virtual bool hasData() const = 0;
+  virtual void paintPlot(QPainter &p, const QRectF &plot) = 0;
+  virtual QString tipAt(const QPointF &) const { return QString(); }
+
+  void legend(QPainter &p, const QString &s) {
+    const QFontMetrics fm(p.font());
+    const int w = width() - QA_AXIS_W - QA_PAD;
+    p.setPen(COL_DIM);
+    p.drawText(QRectF(QA_AXIS_W, QA_PAD / 2.0, w, fm.height()), ALIGN_TEXT,
+               fm.elidedText(s, Qt::ElideRight, w));
+  }
+
+  void paintEvent(QPaintEvent *) override {
+    QPainter p(this);
+    p.fillRect(rect(), COL_PANEL);
+    p.setFont(font());
+    m_plot = QRectF();
+    if (!m_msg.isEmpty() || !hasData()) {
+      p.setPen(COL_DIM);
+      p.drawText(rect(), Qt::AlignCenter,
+                 m_msg.isEmpty() ? QString::fromLatin1(NOT_AVAILABLE) : m_msg);
+      return;
+    }
+    const QFontMetrics fm(font());
+    const QRectF plot(QA_AXIS_W, QA_PAD + fm.height(), width() - QA_AXIS_W - QA_PAD,
+                      height() - QA_PAD - fm.height() - QA_AXIS_H);
+    if (plot.width() <= 0 || plot.height() <= 0) return;
+    m_plot = plot;
+    paintPlot(p, plot);
+  }
+
+  void mouseMoveEvent(QMouseEvent *e) override {
+    const QString tip = m_plot.contains(e->pos()) ? tipAt(e->pos()) : QString();
+    if (tip.isEmpty()) QToolTip::hideText();
+    else QToolTip::showText(e->globalPos(), tip, this);
+  }
+
+  QString m_msg;
+  QRectF m_plot;  // last painted plot rect (empty: message shown)
+};
+
+struct QaGuide {
+  double days;
+  const char *label;
+};
+static const QaGuide QA_SPEC_GUIDES[] = {{5, "W"},   {10, "2W"},  {21, "M"}, {63, "Q"},
+                                         {126, "6M"}, {252, "Y"}, {504, "2Y"}};
+
+// CYC: normalized periodogram over the period (log axis).
+class QaSpectrumPlot : public QaPlot {
+public:
+  void setData(const QaSpectrum &s) {
+    m_s = s;
+    m_msg.clear();
+    update();
+  }
+
+protected:
+  bool hasData() const override { return m_s.period.size() >= 2; }
+
+  double xOf(double per) const {
+    const double l0 = std::log(m_s.period.last()), l1 = std::log(m_s.period.first());
+    return m_plot.left() + (std::log(per) - l0) / (l1 - l0) * m_plot.width();
+  }
+
+  void paintPlot(QPainter &p, const QRectF &plot) override {
+    double top = m_s.thrFamily;
+    for (double v : m_s.power) top = qMax(top, v);
+    top *= 1.0 + QA_RANGE_PAD_FRAC;
+    auto yOf = [&](double v) { return plot.bottom() - v / top * plot.height(); };
+    qaGridY(p, plot, 0, top, 0, QString());
+    QPen guide(COL_GRID);
+    guide.setStyle(Qt::DotLine);
+    for (const QaGuide &g : QA_SPEC_GUIDES) {
+      if (g.days < m_s.period.last() || g.days > m_s.period.first()) continue;
+      const double x = xOf(g.days);
+      p.setPen(guide);
+      p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+      qaXLabel(p, plot, x, QString("%1 %2d").arg(g.label).arg(g.days), width());
+    }
+    qaHLine(p, plot, yOf(m_s.thrPoint), COL_DIM, Qt::DotLine);
+    qaHLine(p, plot, yOf(m_s.thrFamily), COL_WARN, Qt::DashLine);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QPainterPath path;
+    for (int i = 0; i < m_s.period.size(); ++i) {
+      const QPointF pt(xOf(m_s.period[i]), yOf(m_s.power[i]));
+      if (i == 0) path.moveTo(pt);
+      else path.lineTo(pt);
+    }
+    p.setPen(QPen(COL_AMBER, 1.4));
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(path);
+    const QFontMetrics fm(p.font());
+    for (int idx : m_s.peaks) {
+      const QPointF pt(xOf(m_s.period[idx]), yOf(m_s.power[idx]));
+      const QColor col = m_s.power[idx] >= m_s.thrFamily  ? COL_UP
+                         : m_s.power[idx] >= m_s.thrPoint ? COL_WARN
+                                                          : COL_DIM;
+      p.setPen(Qt::NoPen);
+      p.setBrush(col);
+      p.drawEllipse(pt, QA_DOT_R, QA_DOT_R);
+      p.setPen(COL_TEXT);
+      p.drawText(QPointF(pt.x() + QA_DOT_R + 2, pt.y() - 2),
+                 fmtNum(m_s.period[idx], 1) + "d");
+    }
+    legend(p, QString("power / mean (white noise = 1) by cycle length, log axis") +
+                  QA_MID_DOT + "dotted: 95% one period" + QA_MID_DOT +
+                  "dashed: 95% all periods");
+  }
+
+  QString tipAt(const QPointF &pos) const override {
+    int best = -1;
+    double bd = 0;
+    for (int i = 0; i < m_s.period.size(); ++i) {
+      const double d = std::fabs(xOf(m_s.period[i]) - pos.x());
+      if (best < 0 || d < bd) {
+        best = i;
+        bd = d;
+      }
+    }
+    if (best < 0) return QString();
+    return QString("period %1 trading days\npower %2 x mean")
+        .arg(fmtNum(m_s.period[best], 1), fmtNum(m_s.power[best], 2));
+  }
+
+private:
+  QaSpectrum m_s;
+};
+
+// CYC: mean return per seasonal bucket.
+class QaBarsPlot : public QaPlot {
+public:
+  void setData(const QaProfile &p, const QString &title) {
+    m_p = p;
+    m_title = title;
+    m_msg.clear();
+    update();
+  }
+
+protected:
+  bool hasData() const override { return !m_p.mean.isEmpty(); }
+
+  void paintPlot(QPainter &p, const QRectF &plot) override {
+    double a = 0;
+    for (double v : m_p.mean) a = qMax(a, std::fabs(v));
+    if (a <= 0) a = 1;
+    a *= 1.0 + QA_RANGE_PAD_FRAC;
+    auto yOf = [&](double v) { return plot.bottom() - (v + a) / (2 * a) * plot.height(); };
+    const int dec = 3;
+    qaGridY(p, plot, -a, a, dec, "%");
+    const int n = m_p.mean.size();
+    const double slot = plot.width() / n, bw = slot * QA_BAR_FRAC;
+    const QFontMetrics fm(p.font());
+    int labelW = 1;
+    for (const QString &l : m_p.labels) labelW = qMax(labelW, textWidth(fm, l));
+    const int every = qMax(1, int(std::ceil((labelW + QA_PAD) / slot)));
+    qaHLine(p, plot, yOf(0), COL_DIM, Qt::SolidLine);
+    for (int i = 0; i < n; ++i) {
+      const double x0 = plot.left() + slot * i + (slot - bw) / 2;
+      const double y0 = yOf(0), y1 = yOf(m_p.mean[i]);
+      QColor col = m_p.mean[i] >= 0 ? COL_UP : COL_DOWN;
+      if (std::fabs(m_p.tstat[i]) < QA_T_SIGNIF) col.setAlpha(QA_WEAK_ALPHA);
+      p.fillRect(QRectF(x0, qMin(y0, y1), bw, qMax(1.0, std::fabs(y1 - y0))), col);
+      if (i % every == 0) qaXLabel(p, plot, x0 + bw / 2, m_p.labels[i], width());
+    }
+    legend(p, m_title + "  mean log return per bucket" + QA_MID_DOT +
+                  "solid: |t| \xe2\x89\xa5 2" + QA_MID_DOT + "faded: indistinguishable from noise");
+  }
+
+  QString tipAt(const QPointF &pos) const override {
+    const int n = m_p.mean.size();
+    if (n == 0) return QString();
+    const int i = qBound(0, int((pos.x() - m_plot.left()) / (m_plot.width() / n)), n - 1);
+    return QString("%1\nmean %2%  t %3\nn = %4")
+        .arg(m_p.labels[i], fmtSigned(m_p.mean[i], 3), fmtSigned(m_p.tstat[i], 2))
+        .arg(m_p.count[i]);
+  }
+
+private:
+  QaProfile m_p;
+  QString m_title;
+};
+
+// JMP: price with jumps / wavelet shocks over a Haar scalogram strip.
+class QaShockPlot : public QaPlot {
+public:
+  void setData(const QaSeries &s, const QaWavelet &w, const QVector<QaShock> &shocks) {
+    m_c = s.c;
+    m_t = s.t;
+    m_w = w;
+    m_shocks = shocks;
+    m_msg.clear();
+    update();
+  }
+
+protected:
+  bool hasData() const override { return m_c.size() >= 2; }
+
+  double xOf(double i) const {
+    return m_plot.left() + m_plot.width() * i / (m_c.size() - 1);
+  }
+
+  void paintPlot(QPainter &p, const QRectF &all) override {
+    const int levels = m_w.z.size();
+    const double stripH = levels * QA_SCALO_ROW_H;
+    const QRectF pr(all.left(), all.top(), all.width(), all.height() - stripH - QA_PAD);
+    const QRectF sr(all.left(), all.bottom() - stripH, all.width(), stripH);
+    if (pr.height() <= 0) return;
+    const int n = m_c.size();
+    double lo = m_c[0], hi = m_c[0];
+    for (double v : m_c) {
+      lo = qMin(lo, v);
+      hi = qMax(hi, v);
+    }
+    if (hi <= lo) hi = lo + 1.0;
+    const double pad = (hi - lo) * CHART_Y_PAD_FRAC;
+    lo -= pad;
+    hi += pad;
+    auto yOf = [&](double v) { return pr.bottom() - (v - lo) / (hi - lo) * pr.height(); };
+    qaGridY(p, pr, lo, hi, 2, QString());
+    for (const QaShock &s : m_shocks) {
+      if (s.jump) continue;
+      QColor col = s.move >= 0 ? COL_UP : COL_DOWN;
+      col.setAlpha(QA_SPAN_ALPHA);
+      const double x0 = xOf(s.startBar), x1 = xOf(s.bar);
+      p.fillRect(QRectF(x0, pr.top(), qMax(1.0, x1 - x0), pr.height()), col);
+    }
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QPainterPath path;
+    for (int i = 0; i < n; ++i) {
+      const QPointF pt(xOf(i), yOf(m_c[i]));
+      if (i == 0) path.moveTo(pt);
+      else path.lineTo(pt);
+    }
+    p.setPen(QPen(COL_TEXT, 1.2));
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(path);
+    for (const QaShock &s : m_shocks) {
+      if (!s.jump || s.bar >= n) continue;
+      p.setPen(QPen(COL_PANEL, 1.0));
+      p.setBrush(s.move >= 0 ? COL_UP : COL_DOWN);
+      p.drawEllipse(QPointF(xOf(s.bar), yOf(m_c[s.bar])), QA_MARK_R, QA_MARK_R);
+    }
+    p.setRenderHint(QPainter::Antialiasing, false);
+    const QFont normal = p.font();
+    QFont small = normal;
+    small.setPixelSize(QA_SMALL_FONT_PX);
+    p.setFont(small);
+    const double cw = sr.width() / (n - 1);
+    for (int j = 0; j < levels; ++j) {
+      const QRectF row(sr.left(), sr.top() + j * QA_SCALO_ROW_H, sr.width(), QA_SCALO_ROW_H - 1);
+      p.fillRect(row, COL_ALT);
+      const QVector<double> &z = m_w.z[j];
+      for (int k = 0; k < z.size(); ++k) {
+        if (z[k] == 0) continue;
+        QColor col = z[k] > 0 ? COL_UP : COL_DOWN;
+        col.setAlphaF(qMin(1.0, std::fabs(z[k]) / QA_SCALO_SAT));
+        p.fillRect(QRectF(xOf(k + 1) - cw / 2, row.top(), cw + 0.5, row.height()), col);
+      }
+      p.setPen(COL_DIM);
+      p.drawText(QRectF(0, row.top(), all.left() - QA_PAD / 2.0, row.height()), ALIGN_NUM,
+                 QString("%1d").arg(1 << j));
+    }
+    p.setFont(normal);
+    for (int k = 0; k <= QA_X_TICKS; ++k) {
+      const int i = (n - 1) * k / QA_X_TICKS;
+      qaXLabel(p, all, xOf(i), qaDateStr(m_t[i], QA_AXIS_DATE_FMT), width());
+    }
+    legend(p, QString("\xe2\x97\x8f jump (Lee-Mykland, 5%)") + QA_MID_DOT +
+                  "shaded: wavelet shock 2-32d" + QA_MID_DOT +
+                  "strip: Haar MODWT |W| / \xcf\x83 by scale (green up, red down)");
+  }
+
+  QString tipAt(const QPointF &pos) const override {
+    const int n = m_c.size();
+    const int i = qBound(0, int(std::lround((pos.x() - m_plot.left()) / m_plot.width() * (n - 1))), n - 1);
+    QString tip = QString("%1  %2").arg(qaDateStr(m_t[i], QA_DATE_FMT), fmtPrice(m_c[i]));
+    if (i > 0) tip += "  " + fmtPctSigned((m_c[i] / m_c[i - 1] - 1.0) * PCT_SCALE);
+    for (const QaShock &s : m_shocks) {
+      if (i < s.startBar + (s.jump ? 1 : 0) || i > s.bar) continue;
+      tip += QString("\n%1 %2  %3  score %4")
+                 .arg(s.jump ? "JUMP" : "WAVE")
+                 .arg(QString("%1d").arg(1 << s.level))
+                 .arg(fmtPctSigned(s.move * PCT_SCALE), fmtNum(s.score, 1));
+    }
+    return tip;
+  }
+
+private:
+  QVector<double> m_c;
+  QVector<qint64> m_t;
+  QaWavelet m_w;
+  QVector<QaShock> m_shocks;
+};
+
+// ITO: recent history and the GBM price cone.
+class QaConePlot : public QaPlot {
+public:
+  void setData(const QaSeries &s, double nu, double sigma, int horizon) {
+    const int from = qMax(0, s.c.size() - QA_CONE_HISTORY);
+    m_c = s.c.mid(from);
+    m_t = s.t.mid(from);
+    m_nu = nu;
+    m_sigma = sigma;
+    m_h = horizon;
+    m_msg.clear();
+    update();
+  }
+
+protected:
+  bool hasData() const override { return m_c.size() >= 2 && m_h > 0; }
+
+  double band(int h, double z) const {
+    return qaGbmQuantile(m_c.last(), m_nu, m_sigma, h, z);
+  }
+
+  double xOf(double i) const {
+    return m_plot.left() + m_plot.width() * i / (m_c.size() - 1 + m_h);
+  }
+
+  void paintPlot(QPainter &p, const QRectF &plot) override {
+    const int n = m_c.size();
+    const double s0 = m_c.last();
+    double lo = s0, hi = s0;
+    for (double v : m_c) {
+      lo = qMin(lo, v);
+      hi = qMax(hi, v);
+    }
+    for (int h = 1; h <= m_h; ++h) {
+      lo = qMin(lo, band(h, -QA_Z95));
+      hi = qMax(hi, band(h, QA_Z95));
+    }
+    const double pad = (hi - lo) * CHART_Y_PAD_FRAC;
+    lo -= pad;
+    hi += pad;
+    auto yOf = [&](double v) { return plot.bottom() - (v - lo) / (hi - lo) * plot.height(); };
+    qaGridY(p, plot, lo, hi, 2, QString());
+    p.setRenderHint(QPainter::Antialiasing, true);
+    auto fillBand = [&](double z, int alpha) {
+      QPolygonF poly;
+      poly << QPointF(xOf(n - 1), yOf(s0));
+      for (int h = 1; h <= m_h; ++h) poly << QPointF(xOf(n - 1 + h), yOf(band(h, z)));
+      for (int h = m_h; h >= 1; --h) poly << QPointF(xOf(n - 1 + h), yOf(band(h, -z)));
+      QColor col = COL_AMBER;
+      col.setAlpha(alpha);
+      p.setPen(Qt::NoPen);
+      p.setBrush(col);
+      p.drawPolygon(poly);
+    };
+    fillBand(QA_Z95, QA_CONE_ALPHA_95);
+    fillBand(QA_Z68, QA_CONE_ALPHA_68);
+    p.setBrush(Qt::NoBrush);
+    QPainterPath med;
+    med.moveTo(xOf(n - 1), yOf(s0));
+    for (int h = 1; h <= m_h; ++h) med.lineTo(xOf(n - 1 + h), yOf(band(h, 0)));
+    QPen dash(COL_AMBER, 1.2);
+    dash.setStyle(Qt::DashLine);
+    p.setPen(dash);
+    p.drawPath(med);
+    QPainterPath hist;
+    for (int i = 0; i < n; ++i) {
+      const QPointF pt(xOf(i), yOf(m_c[i]));
+      if (i == 0) hist.moveTo(pt);
+      else hist.lineTo(pt);
+    }
+    p.setPen(QPen(COL_TEXT, 1.2));
+    p.drawPath(hist);
+    QPen now(COL_DIM);
+    now.setStyle(Qt::DotLine);
+    p.setPen(now);
+    p.drawLine(QPointF(xOf(n - 1), plot.top()), QPointF(xOf(n - 1), plot.bottom()));
+    const QFontMetrics fm(p.font());
+    p.setPen(COL_TEXT);
+    for (double z : {QA_Z95, 0.0, -QA_Z95}) {
+      const QString t = fmtPrice(band(m_h, z));
+      p.drawText(QPointF(plot.right() - textWidth(fm, t) - 2, yOf(band(m_h, z)) - 2), t);
+    }
+    qaXLabel(p, plot, xOf(0), qaDateStr(m_t.first(), QA_DATE_FMT), width());
+    qaXLabel(p, plot, xOf(n - 1), qaDateStr(m_t.last(), QA_DATE_FMT), width());
+    qaXLabel(p, plot, xOf(n - 1 + m_h), QString("+%1 td").arg(m_h), width());
+    legend(p, QString("GBM via It\xc3\xb4: ln S_T ~ N(ln S0 + \xce\xbdT, \xcf\x83\xc2\xb2T)") +
+                  QA_MID_DOT + "bands 68% / 95%" + QA_MID_DOT + "dashed: median");
+  }
+
+  QString tipAt(const QPointF &pos) const override {
+    const int n = m_c.size();
+    const int total = n - 1 + m_h;
+    const int i = qBound(0, int(std::lround((pos.x() - m_plot.left()) / m_plot.width() * total)), total);
+    if (i < n) return QString("%1  %2").arg(qaDateStr(m_t[i], QA_DATE_FMT), fmtPrice(m_c[i]));
+    const int h = i - (n - 1);
+    return QString("+%1 trading days\n95%: %2 - %3\n68%: %4 - %5\nmedian %6")
+        .arg(h)
+        .arg(fmtPrice(band(h, -QA_Z95)), fmtPrice(band(h, QA_Z95)),
+             fmtPrice(band(h, -QA_Z68)), fmtPrice(band(h, QA_Z68)), fmtPrice(band(h, 0)));
+  }
+
+private:
+  QVector<double> m_c;
+  QVector<qint64> m_t;
+  double m_nu = 0, m_sigma = 0;
+  int m_h = 0;
+};
+
+// PCA: factor loadings of every stock on two principal components.
+class QaScatterPlot : public QaPlot {
+public:
+  void setData(const QStringList &syms, const QVector<double> &xs, const QVector<double> &ys,
+               const QVector<QColor> &cols, const QString &xName, const QString &yName) {
+    m_syms = syms;
+    m_x = xs;
+    m_y = ys;
+    m_cols = cols;
+    m_xName = xName;
+    m_yName = yName;
+    m_msg.clear();
+    update();
+  }
+
+protected:
+  bool hasData() const override { return !m_x.isEmpty(); }
+
+  void paintPlot(QPainter &p, const QRectF &plot) override {
+    double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    for (int i = 0; i < m_x.size(); ++i) {
+      x0 = qMin(x0, m_x[i]);
+      x1 = qMax(x1, m_x[i]);
+      y0 = qMin(y0, m_y[i]);
+      y1 = qMax(y1, m_y[i]);
+    }
+    const double minSpan = 0.1;
+    const double px = qMax(minSpan, x1 - x0) * QA_RANGE_PAD_FRAC;
+    const double py = qMax(minSpan, y1 - y0) * QA_RANGE_PAD_FRAC;
+    x0 -= px;
+    x1 += px;
+    y0 -= py;
+    y1 += py;
+    auto xOf = [&](double v) { return plot.left() + (v - x0) / (x1 - x0) * plot.width(); };
+    auto yOf = [&](double v) { return plot.bottom() - (v - y0) / (y1 - y0) * plot.height(); };
+    qaGridY(p, plot, y0, y1, 2, QString());
+    const double step = niceStep((x1 - x0) / QA_X_TICKS);
+    for (double v = std::ceil(x0 / step) * step; v <= x1; v += step) {
+      p.setPen(COL_GRID);
+      p.drawLine(QPointF(xOf(v), plot.top()), QPointF(xOf(v), plot.bottom()));
+      qaXLabel(p, plot, xOf(v), fmtNum(std::fabs(v) < step * 1e-6 ? 0.0 : v, 2), width());
+    }
+    QPen zero(COL_DIM);
+    zero.setStyle(Qt::DashLine);
+    p.setPen(zero);
+    p.drawLine(QPointF(xOf(0), plot.top()), QPointF(xOf(0), plot.bottom()));
+    p.drawLine(QPointF(plot.left(), yOf(0)), QPointF(plot.right(), yOf(0)));
+    const QFontMetrics fm(p.font());
+    p.setPen(COL_DIM);
+    p.drawText(QPointF(plot.right() - textWidth(fm, m_xName) - 2, plot.bottom() - 3), m_xName);
+    p.drawText(QPointF(plot.left() + 3, plot.top() + fm.ascent()), m_yName);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    m_pts.clear();
+    for (int i = 0; i < m_x.size(); ++i) m_pts.append(QPointF(xOf(m_x[i]), yOf(m_y[i])));
+    for (int i = m_x.size() - 1; i >= 0; --i) {  // the ticker (0) on top
+      const QPointF pt = m_pts[i];
+      p.setPen(Qt::NoPen);
+      p.setBrush(m_cols[i]);
+      p.drawEllipse(pt, QA_DOT_R, QA_DOT_R);
+      if (i == 0) {
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(COL_AMBER, 2.0));
+        p.drawEllipse(pt, QA_TARGET_R, QA_TARGET_R);
+      }
+      p.setPen(i == 0 ? COL_AMBER : COL_TEXT);
+      p.drawText(QPointF(pt.x() + QA_TARGET_R + 1, pt.y() + fm.ascent() / 2.0 - 1), m_syms[i]);
+    }
+    legend(p, QString("loading = corr(returns, PC)") + QA_MID_DOT +
+                  "color: dominant factor beyond PC1" + QA_MID_DOT + "ring: analysed ticker");
+  }
+
+  QString tipAt(const QPointF &pos) const override {
+    for (int i = 0; i < m_pts.size(); ++i) {
+      const QPointF d = m_pts[i] - pos;
+      if (d.x() * d.x() + d.y() * d.y() <= QA_TARGET_R * QA_TARGET_R)
+        return QString("%1\n%2 %3\n%4 %5")
+            .arg(m_syms[i], m_xName, fmtSigned(m_x[i], 3), m_yName, fmtSigned(m_y[i], 3));
+    }
+    return QString();
+  }
+
+private:
+  QStringList m_syms;
+  QVector<double> m_x, m_y;
+  QVector<QColor> m_cols;
+  QString m_xName, m_yName;
+  QVector<QPointF> m_pts;  // screen positions of the last paint
+};
+
+// ---------------------------------------------------------------------------
+// AnalysisPage: the ANALYSE workspace (CYC / JMP / ITO / PCA panels).
+// ---------------------------------------------------------------------------
+
+static const ComboItem QA_RANGE_ITEMS[] = {
+    {"1Y", "1y"}, {"2Y", "2y"}, {"5Y", "5y"}, {"10Y", "10y"}};
+// Order = QaProfileKind.
+static const char *QA_PROFILE_LABELS[] = {"HOUR (ET)", "WEEKDAY", "MONTH", "MONTH OF QTR"};
+static const char *QA_PROFILE_TITLES[] = {"HOUR (ET, 60m bars, 6mo)", "WEEKDAY", "MONTH",
+                                          "MONTH OF QUARTER"};
+static const char *QA_DRIFT_LABELS[] = {"DRIFT HIST", "DRIFT \xce\xbc=0"};
+static const char *QA_VOL_LABELS[] = {"VOL HIST", "VOL EWMA"};
+static const char *QA_AXES_LABELS[] = {"PC1 x PC2", "PC2 x PC3", "PC1 x PC3"};
+static const int QA_AXES[][2] = {{0, 1}, {1, 2}, {0, 2}};
+static const char *QA_SHOCK_HEADERS[] = {"DATE", "MOVE", "TYPE", "SCALE", "SCORE"};
+static const int QA_SHOCK_COL_W[] = {96, 80, 56, 56, 60};
+static const char *QA_ITO_HEADERS[] = {"HORIZON", "MEDIAN", "68% RANGE", "95% RANGE",
+                                       "P(UP)", "E[S]", "HIT 68/95"};
+static const int QA_ITO_COL_W[] = {66, 80, 150, 150, 60, 80, 90};
+static const char *QA_PCA_HEADERS[] = {"SYM", "CORR", "SIM", "GROUP", "PC1", "PC2", "PC3"};
+static const int QA_PCA_COL_W[] = {72, 60, 60, 64, 64, 64, 64};
+static const double QA_FAT_TAIL_COVERAGE = 0.93;  // 95% band hit below: warn
+
+static void qaFill(QComboBox *cb, const char *const *labels, int n) {
+  for (int i = 0; i < n; ++i) cb->addItem(QString::fromUtf8(labels[i]));
+}
+
+class AnalysisPage : public QWidget {
+public:
+  std::function<void()> onSettingsChanged;
+  std::function<void(const QString &)> onOpen;  // DES: show it in the terminal
+
+  explicit AnalysisPage(Api *api) : m_api(api) {
+    QVBoxLayout *v = new QVBoxLayout(this);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(0);
+
+    QWidget *bar = new QWidget;
+    bar->setObjectName("panelBar");
+    QHBoxLayout *h = new QHBoxLayout(bar);
+    h->setContentsMargins(PANEL_PAD, PANEL_PAD, PANEL_PAD, PANEL_PAD);
+    h->setSpacing(PANEL_SPACING);
+    QLabel *title = new QLabel(QA_TITLE);
+    title->setObjectName("panelTitle");
+    h->addWidget(title);
+    h->addWidget(barLabel("TICKER"));
+    m_ticker = new QLineEdit;
+    m_ticker->setFixedWidth(QA_TICKER_EDIT_W);
+    m_ticker->setToolTip("Ticker to analyse <Enter>");
+    QObject::connect(m_ticker, &QLineEdit::returnPressed, this, [this]() { run(); });
+    h->addWidget(m_ticker);
+    h->addWidget(barLabel("LOOKBACK"));
+    m_range = new QComboBox;
+    fillCombo(m_range, QA_RANGE_ITEMS, COUNT_OF(QA_RANGE_ITEMS));
+    m_range->setCurrentIndex(qMax(0, m_range->findData(QString(QA_DEFAULT_RANGE))));
+    m_range->setToolTip("Daily bars used by every method");
+    onComboChanged(m_range, this, [this](int) { run(); });
+    h->addWidget(m_range);
+    h->addWidget(barLabel("PEERS"));
+    m_peers = new QLineEdit(QString(QA_DEFAULT_PEERS));
+    m_peers->setFixedWidth(QA_PEERS_EDIT_W);
+    m_peers->setToolTip(QString("PCA universe: comma separated tickers (max %1) <Enter>")
+                            .arg(QA_MAX_PEERS));
+    QObject::connect(m_peers, &QLineEdit::returnPressed, this, [this]() {
+      m_peers->setText(parseSymbolList(m_peers->text()).join(","));
+      run();
+    });
+    h->addWidget(m_peers);
+    QPushButton *runBtn = new QPushButton("RUN");
+    runBtn->setToolTip("Reload the bars and recompute everything");
+    QObject::connect(runBtn, &QPushButton::clicked, this, [this]() { run(); });
+    h->addWidget(runBtn);
+    QPushButton *desBtn = new QPushButton("DES");
+    desBtn->setToolTip("Open the analysed ticker in the terminal");
+    QObject::connect(desBtn, &QPushButton::clicked, this, [this]() {
+      if (onOpen && !m_sym.isEmpty()) onOpen(m_sym);
+    });
+    h->addWidget(desBtn);
+    h->addStretch(1);
+    m_status = new QLabel;
+    m_status->setObjectName("panelStatus");
+    h->addWidget(m_status);
+    v->addWidget(bar);
+
+    buildCycles();
+    buildShocks();
+    buildIto();
+    buildPca();
+    QSplitter *top = new QSplitter(Qt::Horizontal);
+    QSplitter *bottom = new QSplitter(Qt::Horizontal);
+    QSplitter *rows = new QSplitter(Qt::Vertical);
+    for (QSplitter *s : {top, bottom, rows}) s->setHandleWidth(SPLITTER_HANDLE);
+    top->addWidget(m_cycP.frame);
+    top->addWidget(m_jmpP.frame);
+    bottom->addWidget(m_itoP.frame);
+    bottom->addWidget(m_pcaP.frame);
+    rows->addWidget(top);
+    rows->addWidget(bottom);
+    v->addWidget(rows, 1);
+    applyLabelColors();
+  }
+
+  // Shown: analyses the terminal's ticker when it changed since last time.
+  void activate(const QString &mainSym) {
+    if (mainSym == m_lastMain && !m_sym.isEmpty()) return;
+    m_lastMain = mainSym;
+    m_ticker->setText(mainSym);
+    run();
+  }
+
+  QString peers() const { return m_peers->text(); }
+  void setPeers(const QString &s) {
+    const QStringList l = parseSymbolList(s);
+    if (!l.isEmpty()) m_peers->setText(l.join(","));
+  }
+  QString rangeKey() const { return m_range->currentData().toString(); }
+  void setRangeKey(const QString &k) {
+    const int i = m_range->findData(k);
+    if (i < 0) return;
+    const QSignalBlocker block(m_range);
+    m_range->setCurrentIndex(i);
+  }
+
+  void themeChanged() {
+    applyLabelColors();
+    renderCycles();
+    renderProfile();
+    renderShocks();
+    renderIto();
+    renderPca();
+  }
+
+private:
+  static QLabel *barLabel(const char *text) {
+    QLabel *l = new QLabel(text);
+    l->setObjectName("panelStatus");
+    return l;
+  }
+
+  static QLabel *infoLabel() {
+    QLabel *l = new QLabel;
+    l->setWordWrap(true);
+    l->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    l->setContentsMargins(PANEL_PAD, PANEL_PAD / 2, PANEL_PAD, PANEL_PAD / 2);
+    return l;
+  }
+
+  void applyLabelColors() {
+    for (QLabel *l : {m_cycInfo, m_jmpInfo, m_itoInfo, m_pcaInfo}) setLabelColor(l, COL_TEXT);
+  }
+
+  void buildCycles() {
+    m_cycP = makePanel("CYC  CYCLES & SEASONALITY  \xc2\xb7  Fourier / spectral analysis");
+    m_profileBox = new QComboBox;
+    qaFill(m_profileBox, QA_PROFILE_LABELS, COUNT_OF(QA_PROFILE_LABELS));
+    m_profileBox->setToolTip("Seasonality buckets: intraday hour, weekday, month, month of the quarter");
+    onComboChanged(m_profileBox, this, [this](int) { renderProfile(); });
+    m_cycP.addControl(m_profileBox);
+    m_spec = new QaSpectrumPlot;
+    m_bars = new QaBarsPlot;
+    m_cycInfo = infoLabel();
+    m_cycP.body->addWidget(m_spec, 3);
+    m_cycP.body->addWidget(m_bars, 2);
+    m_cycP.body->addWidget(m_cycInfo);
+  }
+
+  void buildShocks() {
+    m_jmpP = makePanel("JMP  CRASHES & SPIKES  \xc2\xb7  wavelets / jump-diffusion");
+    m_shockPlot = new QaShockPlot;
+    m_jmpInfo = infoLabel();
+    m_shockTable = makeTable(headersOf(QA_SHOCK_HEADERS, COUNT_OF(QA_SHOCK_HEADERS)));
+    setColumnWidths(m_shockTable, QA_SHOCK_COL_W, COUNT_OF(QA_SHOCK_COL_W));
+    m_jmpP.body->addWidget(m_shockPlot, 3);
+    m_jmpP.body->addWidget(m_jmpInfo);
+    m_jmpP.body->addWidget(m_shockTable, 2);
+  }
+
+  void buildIto() {
+    m_itoP = makePanel("ITO  PRICE RANGES  \xc2\xb7  stochastic calculus (It\xc3\xb4's lemma)");
+    m_driftBox = new QComboBox;
+    qaFill(m_driftBox, QA_DRIFT_LABELS, COUNT_OF(QA_DRIFT_LABELS));
+    m_driftBox->setToolTip("Drift: historic mean log return, or \xce\xbc = 0 (price a martingale)");
+    m_volBox = new QComboBox;
+    qaFill(m_volBox, QA_VOL_LABELS, COUNT_OF(QA_VOL_LABELS));
+    m_volBox->setToolTip("Volatility: whole lookback, or EWMA (\xce\xbb = 0.94, reacts to the current regime)");
+    m_coneBox = new QComboBox;
+    for (const QaHorizon &hz : QA_HORIZONS) m_coneBox->addItem(QString("CONE %1").arg(hz.label));
+    m_coneBox->setCurrentIndex(QA_DEFAULT_CONE);
+    for (QComboBox *cb : {m_driftBox, m_volBox, m_coneBox}) {
+      onComboChanged(cb, this, [this](int) { renderIto(); });
+      m_itoP.addControl(cb);
+    }
+    m_cone = new QaConePlot;
+    m_itoInfo = infoLabel();
+    m_itoTable = makeTable(headersOf(QA_ITO_HEADERS, COUNT_OF(QA_ITO_HEADERS)));
+    setColumnWidths(m_itoTable, QA_ITO_COL_W, COUNT_OF(QA_ITO_COL_W));
+    m_itoP.body->addWidget(m_cone, 3);
+    m_itoP.body->addWidget(m_itoInfo);
+    m_itoP.body->addWidget(m_itoTable, 2);
+  }
+
+  void buildPca() {
+    m_pcaP = makePanel("PCA  CORRELATED STOCKS  \xc2\xb7  principal component analysis");
+    m_axesBox = new QComboBox;
+    qaFill(m_axesBox, QA_AXES_LABELS, COUNT_OF(QA_AXES_LABELS));
+    m_axesBox->setCurrentIndex(1);  // beyond the market factor
+    m_axesBox->setToolTip("Components on the scatter axes");
+    onComboChanged(m_axesBox, this, [this](int) { renderPca(); });
+    m_pcaP.addControl(m_axesBox);
+    m_scatter = new QaScatterPlot;
+    m_pcaInfo = infoLabel();
+    m_pcaTable = makeTable(headersOf(QA_PCA_HEADERS, COUNT_OF(QA_PCA_HEADERS)));
+    setColumnWidths(m_pcaTable, QA_PCA_COL_W, COUNT_OF(QA_PCA_COL_W));
+    m_pcaTable->setToolTip("Double-click a row to analyse that ticker");
+    QObject::connect(m_pcaTable, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+      QTableWidgetItem *it = m_pcaTable->item(row, 0);
+      const QString sym = it ? normSymbol(it->text()) : QString();
+      if (sym.isEmpty() || sym == m_sym) return;
+      m_ticker->setText(sym);
+      run();
+    });
+    m_pcaP.body->addWidget(m_scatter, 3);
+    m_pcaP.body->addWidget(m_pcaInfo);
+    m_pcaP.body->addWidget(m_pcaTable, 2);
+  }
+
+  // ---- data -----------------------------------------------------------------
+
+  void fetch(const QString &sym, const QString &rng, const QString &iv,
+             std::function<void(const QaSeries &)> cb) {
+    QUrlQuery q;
+    q.addQueryItem("range", rng);
+    q.addQueryItem("interval", iv);
+    m_api->getJson(QString(ROUTE_CHART) + Api::pathSeg(sym), q,
+                   [sym, cb](int st, const QJsonObject &o, const QString &err) {
+                     cb(qaSeries(sym, bodyError(st, o, err), o));
+                   });
+  }
+
+  void run() {
+    const QString sym = normSymbol(m_ticker->text());
+    if (sym.isEmpty()) {
+      setPanelError(m_status, "invalid ticker");
+      return;
+    }
+    m_ticker->setText(sym);
+    m_sym = sym;
+    const int seq = ++m_seq;
+    const QString rng = rangeKey();
+    QStringList peers = parseSymbolList(m_peers->text());
+    peers.removeAll(sym);
+    while (peers.size() > QA_MAX_PEERS) peers.removeLast();
+    m_peerOrder = peers;
+    m_peerData.clear();
+    m_peersLeft = peers.size();
+    m_daily = QaSeries();
+    m_intraday = QaSeries();
+    m_hourProfile = QaProfile();
+    m_dailyReady = m_intradayReady = m_haveDaily = m_havePca = false;
+    m_specText.clear();
+
+    const QString busy = QString("Loading %1\xe2\x80\xa6").arg(sym);
+    setPanelBusy(m_status, busy);
+    for (QaPlot *pl : std::initializer_list<QaPlot *>{m_spec, m_bars, m_shockPlot, m_cone, m_scatter})
+      pl->setMessage(busy);
+    for (QTableWidget *t : {m_shockTable, m_itoTable, m_pcaTable}) setTableMessage(t, LOADING_TEXT);
+    for (QLabel *l : {m_cycInfo, m_jmpInfo, m_itoInfo, m_pcaInfo}) l->clear();
+    for (QLabel *l : {m_cycP.status, m_jmpP.status, m_itoP.status, m_pcaP.status})
+      setPanelBusy(l, LOADING_TEXT);
+    if (onSettingsChanged) onSettingsChanged();
+
+    fetch(sym, rng, QA_DAILY_INTERVAL, [this, seq](const QaSeries &s) {
+      if (seq != m_seq) return;
+      m_daily = s;
+      m_dailyReady = true;
+      analyseDaily();
+      maybePca();
+    });
+    fetch(sym, QA_INTRADAY_RANGE, QA_INTRADAY_INTERVAL, [this, seq](const QaSeries &s) {
+      if (seq != m_seq) return;
+      m_intraday = s;
+      m_intradayReady = true;
+      if (s.err.isEmpty()) m_hourProfile = qaHourProfile(s);
+      renderProfile();
+    });
+    for (const QString &p : peers) {
+      fetch(p, rng, QA_DAILY_INTERVAL, [this, seq](const QaSeries &s) {
+        if (seq != m_seq) return;
+        m_peerData.insert(s.symbol, s);
+        --m_peersLeft;
+        if (m_peersLeft > 0)
+          setPanelBusy(m_pcaP.status, QString("peers %1/%2")
+                                          .arg(m_peerOrder.size() - m_peersLeft)
+                                          .arg(m_peerOrder.size()));
+        maybePca();
+      });
+    }
+  }
+
+  void analyseDaily() {
+    QString err = m_daily.err;
+    if (err.isEmpty() && m_daily.c.size() < QA_MIN_BARS)
+      err = QString("only %1 daily bars (need %2)").arg(m_daily.c.size()).arg(QA_MIN_BARS);
+    if (!err.isEmpty()) {
+      setPanelError(m_status, m_sym + ": " + err);
+      for (QLabel *l : {m_cycP.status, m_jmpP.status, m_itoP.status}) setPanelError(l, err);
+      for (QaPlot *pl : std::initializer_list<QaPlot *>{m_spec, m_shockPlot, m_cone})
+        pl->setMessage(err);
+      for (QTableWidget *t : {m_shockTable, m_itoTable}) setTableMessage(t, err);
+      if (QaProfileKind(m_profileBox->currentIndex()) != QA_PROF_HOUR) m_bars->setMessage(err);
+      return;
+    }
+    m_haveDaily = true;
+    m_r = qaLogReturns(m_daily.c);
+    m_specData = qaPeriodogram(m_r);
+    m_dow = qaDailyProfile(m_daily, QA_PROF_DOW);
+    m_month = qaDailyProfile(m_daily, QA_PROF_MONTH);
+    m_qmonth = qaDailyProfile(m_daily, QA_PROF_QMONTH);
+    m_wave = qaHaarModwt(m_r);
+    m_jumps = qaLeeMykland(m_r);
+    m_waveShocks = qaWaveShocks(m_wave, m_r);
+    m_jm = qaJumpModel(m_r, m_jumps);
+    m_gbm = qaGbm(m_daily.c, m_r);
+    setPanelBusy(m_status, QString("%1  %2 daily bars  %3 \xe2\x86\x92 %4")
+                               .arg(m_sym)
+                               .arg(m_daily.c.size())
+                               .arg(qaDateStr(m_daily.t.first(), QA_DATE_FMT),
+                                    qaDateStr(m_daily.t.last(), QA_DATE_FMT)));
+    renderCycles();
+    renderProfile();
+    renderShocks();
+    renderIto();
+  }
+
+  void maybePca() {
+    if (!m_dailyReady || m_peersLeft > 0) return;
+    if (!m_daily.err.isEmpty()) {
+      setPanelError(m_pcaP.status, m_daily.err);
+      m_scatter->setMessage(m_daily.err);
+      setTableMessage(m_pcaTable, m_daily.err);
+      return;
+    }
+    QVector<QaSeries> peers;
+    for (const QString &s : m_peerOrder) peers.append(m_peerData.value(s));
+    m_pca = qaPca(m_daily, peers);
+    m_havePca = true;
+    renderPca();
+  }
+
+  // ---- rendering --------------------------------------------------------------
+
+  void renderCycles() {
+    if (!m_haveDaily) return;
+    const QaSpectrum &s = m_specData;
+    if (s.period.size() < 2 || s.peaks.isEmpty()) {
+      m_spec->setMessage("not enough data for a spectrum");
+      m_specText.clear();
+      return;
+    }
+    m_spec->setData(s);
+    QStringList parts;
+    for (int idx : s.peaks) {
+      const QString mark = s.power[idx] >= s.thrFamily  ? QString("**")
+                           : s.power[idx] >= s.thrPoint ? QString("*")
+                                                        : QString();
+      parts << QString("%1d \xc3\x97%2%3")
+                   .arg(fmtNum(s.period[idx], 1), fmtNum(s.power[idx], 1), mark);
+    }
+    const bool real = s.power[s.peaks.first()] >= s.thrFamily;
+    m_specText = "Strongest cycles: " + parts.join(", ") + ". " +
+                 (real ? QString("** clears the all-periods 95% level: a repeating rhythm.")
+                       : QString("None clears the all-periods 95% level: no reliable cycle "
+                                 "(* = only nominally significant)."));
+    m_cycP.status->setText(QString("n = %1 returns").arg(s.n));
+    setLabelColor(m_cycP.status, real ? COL_UP : COL_DIM);
+  }
+
+  void renderProfile() {
+    if (m_sym.isEmpty()) return;  // nothing requested yet
+    const QaProfileKind kind = QaProfileKind(m_profileBox->currentIndex());
+    const QaProfile *p = nullptr;
+    QString msg;
+    if (kind == QA_PROF_HOUR) {
+      if (!m_intradayReady) msg = LOADING_TEXT;
+      else if (!m_intraday.err.isEmpty()) msg = "60m bars: " + m_intraday.err;
+      else if (m_hourProfile.mean.isEmpty()) msg = "no intraday bars";
+      else p = &m_hourProfile;
+    } else {
+      if (!m_haveDaily) return;
+      p = kind == QA_PROF_DOW ? &m_dow : kind == QA_PROF_MONTH ? &m_month : &m_qmonth;
+    }
+    const QString title = QString::fromLatin1(QA_PROFILE_TITLES[kind]);
+    if (!p) {
+      m_bars->setMessage(msg);
+      m_cycInfo->setText(m_specText);
+      return;
+    }
+    m_bars->setData(*p, title);
+    int best = 0, worst = 0;
+    for (int i = 1; i < p->mean.size(); ++i) {
+      if (p->mean[i] > p->mean[best]) best = i;
+      if (p->mean[i] < p->mean[worst]) worst = i;
+    }
+    const QString summary =
+        QString("%1: best %2 %3% (t %4), worst %5 %6% (t %7).")
+            .arg(title, p->labels[best], fmtSigned(p->mean[best], 3),
+                 fmtSigned(p->tstat[best], 1), p->labels[worst],
+                 fmtSigned(p->mean[worst], 3), fmtSigned(p->tstat[worst], 1));
+    m_cycInfo->setText(m_specText.isEmpty() ? summary : m_specText + "\n" + summary);
+  }
+
+  void renderShocks() {
+    if (!m_haveDaily) return;
+    QVector<QaShock> all = m_jumps;
+    all += m_waveShocks;
+    std::sort(all.begin(), all.end(), [](const QaShock &a, const QaShock &b) {
+      return a.bar != b.bar ? a.bar > b.bar : a.level < b.level;
+    });
+    m_shockPlot->setData(m_daily, m_wave, all);
+    QTableWidget *t = m_shockTable;
+    if (all.isEmpty()) {
+      setTableMessage(t, "no shocks detected");
+    } else {
+      t->clearSpans();
+      const int rows = qMin(all.size(), QA_MAX_SHOCK_ROWS);
+      t->setRowCount(rows);
+      for (int r = 0; r < rows; ++r) {
+        const QaShock &s = all[r];
+        setCell(t, r, 0, qaDateStr(m_daily.t[s.bar], QA_DATE_FMT));
+        setCell(t, r, 1, fmtPctSigned(s.move * PCT_SCALE), changeColor(s.move), ALIGN_NUM);
+        setCell(t, r, 2, s.jump ? "JUMP" : "WAVE", s.jump ? COL_WARN : COL_TEXT);
+        setCell(t, r, 3, QString("%1d").arg(1 << s.level), COL_TEXT, ALIGN_NUM);
+        setCell(t, r, 4, fmtNum(s.score, 1), COL_TEXT, ALIGN_NUM);
+        const QString tip = QString("%1 \xe2\x86\x92 %2")
+                                .arg(qaDateStr(m_daily.t[s.startBar], QA_DATE_FMT),
+                                     qaDateStr(m_daily.t[s.bar], QA_DATE_FMT));
+        for (int c = 0; c < t->columnCount(); ++c) cellAt(t, r, c)->setToolTip(tip);
+      }
+    }
+    const QaJumpModel &m = m_jm;
+    m_jmpInfo->setText(
+        QString("Merton jump-diffusion: \xce\xbb %1 jumps/yr" + QString(QA_MID_DOT) +
+                "mean jump %2" + QA_MID_DOT + "jump sd %3" + QA_MID_DOT +
+                "diffusion \xcf\x83 %4/yr" + QA_MID_DOT + "jumps carry %5 of the variance.\n"
+                "%6 single-day jumps (Lee-Mykland, 5%), %7 multi-day wavelet shocks "
+                "(Haar 2-32d, |W| > %8\xcf\x83).")
+            .arg(fmtNum(m.lambda, 1),
+                 m.jumps ? fmtPctSigned((std::exp(m.muJ) - 1.0) * PCT_SCALE) : QString(NOT_AVAILABLE),
+                 m.jumps > 1 ? fmtNum(m.sdJ * PCT_SCALE, 2) + "%" : QString(NOT_AVAILABLE),
+                 fmtNum(m.sigmaD * PCT_SCALE, 1) + "%", fmtNum(m.jumpShare * PCT_SCALE, 0) + "%")
+            .arg(m.jumps)
+            .arg(m_waveShocks.size())
+            .arg(fmtNum(m_wave.thr, 1)));
+    m_jmpP.status->setText(QString("%1 jumps  %2 shocks").arg(m.jumps).arg(m_waveShocks.size()));
+    setLabelColor(m_jmpP.status, m.jumps || !m_waveShocks.isEmpty() ? COL_WARN : COL_DIM);
+  }
+
+  void renderIto() {
+    if (!m_haveDaily) return;
+    const QaGbm &g = m_gbm;
+    const bool ewma = m_volBox->currentIndex() == 1;
+    const bool zeroDrift = m_driftBox->currentIndex() == 1;
+    const double sigma = ewma ? g.sigmaEwma : g.sigmaHist;
+    const double nu = zeroDrift ? -0.5 * sigma * sigma : g.nuHist;
+    const int cone = qBound(0, m_coneBox->currentIndex(), COUNT_OF(QA_HORIZONS) - 1);
+    m_cone->setData(m_daily, nu, sigma, QA_HORIZONS[cone].days);
+    QTableWidget *t = m_itoTable;
+    t->clearSpans();
+    t->setRowCount(COUNT_OF(QA_HORIZONS));
+    for (int r = 0; r < COUNT_OF(QA_HORIZONS); ++r) {
+      const double h = QA_HORIZONS[r].days;
+      auto q = [&](double z) { return qaGbmQuantile(g.s0, nu, sigma, h, z); };
+      const double pUp = sigma > 0 ? qaNormCdf(nu * std::sqrt(h) / sigma) : 0.5;
+      const double mean = g.s0 * std::exp((nu + 0.5 * sigma * sigma) * h);
+      const double c68 = qaCoverage(m_daily.c, g.nuHist, g.sigmaHist, QA_HORIZONS[r].days, QA_Z68);
+      const double c95 = qaCoverage(m_daily.c, g.nuHist, g.sigmaHist, QA_HORIZONS[r].days, QA_Z95);
+      setCell(t, r, 0, QA_HORIZONS[r].label, r == cone ? COL_AMBER : COL_TEXT);
+      setCell(t, r, 1, fmtPrice(q(0)), COL_TEXT, ALIGN_NUM);
+      setCell(t, r, 2, fmtPrice(q(-QA_Z68)) + " - " + fmtPrice(q(QA_Z68)), COL_TEXT, ALIGN_NUM);
+      setCell(t, r, 3, fmtPrice(q(-QA_Z95)) + " - " + fmtPrice(q(QA_Z95)), COL_TEXT, ALIGN_NUM);
+      setCell(t, r, 4, fmtNum(pUp * PCT_SCALE, 0) + "%", COL_TEXT, ALIGN_NUM);
+      setCell(t, r, 5, fmtPrice(mean), COL_TEXT, ALIGN_NUM);
+      if (c68 < 0) {
+        setCell(t, r, 6, NOT_AVAILABLE, COL_DIM, ALIGN_NUM);
+      } else {
+        setCell(t, r, 6, fmtNum(c68 * PCT_SCALE, 0) + "% / " + fmtNum(c95 * PCT_SCALE, 0) + "%",
+                c95 < QA_FAT_TAIL_COVERAGE ? COL_WARN : COL_TEXT, ALIGN_NUM);
+      }
+    }
+    const double ann = QA_TRADING_DAYS, rootAnn = std::sqrt(QA_TRADING_DAYS);
+    m_itoInfo->setText(
+        QString("S0 %1" + QString(QA_MID_DOT) + "\xce\xbd = E[d ln S] %2/yr" + QA_MID_DOT +
+                "\xcf\x83 %3/yr (hist %4, EWMA %5)" + QA_MID_DOT +
+                "It\xc3\xb4: \xce\xbc = \xce\xbd + \xcf\x83\xc2\xb2/2 = %6/yr.\n"
+                "HIT = share of the past h-day moves inside the historic bands "
+                "(Brownian motion: 68% / 95%); lower = fatter tails than the model.")
+            .arg(fmtPrice(g.s0), fmtPctSigned(nu * ann * PCT_SCALE),
+                 fmtNum(sigma * rootAnn * PCT_SCALE, 1) + "%",
+                 fmtNum(g.sigmaHist * rootAnn * PCT_SCALE, 1) + "%",
+                 fmtNum(g.sigmaEwma * rootAnn * PCT_SCALE, 1) + "%",
+                 fmtPctSigned((nu + 0.5 * sigma * sigma) * ann * PCT_SCALE)));
+    m_itoP.status->setText(QString("\xcf\x83 %1%/yr").arg(fmtNum(sigma * rootAnn * PCT_SCALE, 1)));
+    setLabelColor(m_itoP.status, COL_DIM);
+  }
+
+  void renderPca() {
+    if (!m_havePca) return;
+    const QaPca &pc = m_pca;
+    const QString dropped =
+        pc.dropped.isEmpty() ? QString() : "\nDropped: " + pc.dropped.join(", ") + ".";
+    if (!pc.err.isEmpty()) {
+      setPanelError(m_pcaP.status, pc.err);
+      m_scatter->setMessage(pc.err);
+      setTableMessage(m_pcaTable, pc.err);
+      m_pcaInfo->setText(dropped.trimmed());
+      return;
+    }
+    const int N = pc.syms.size();
+    const int ax = qBound(0, m_axesBox->currentIndex(), COUNT_OF(QA_AXES) - 1);
+    const int a = qMin(QA_AXES[ax][0], N - 1), b = qMin(QA_AXES[ax][1], N - 1);
+    QVector<double> xs, ys;
+    QVector<QColor> cols;
+    for (int i = 0; i < N; ++i) {
+      xs << pc.load[i][a];
+      ys << pc.load[i][b];
+      cols << qaGroupColor(pc.group[i]);
+    }
+    m_scatter->setData(pc.syms, xs, ys, cols, QString("PC%1").arg(a + 1),
+                       QString("PC%1").arg(b + 1));
+    QVector<int> order;
+    for (int i = 1; i < N; ++i) order << i;
+    std::sort(order.begin(), order.end(), [&pc](int x, int y) { return pc.sim[x] > pc.sim[y]; });
+    order.prepend(0);
+    QTableWidget *t = m_pcaTable;
+    t->clearSpans();
+    t->setRowCount(N);
+    const int pcs = qMin(QA_PCA_COLS, N);
+    for (int r = 0; r < N; ++r) {
+      const int i = order[r];
+      setCell(t, r, 0, pc.syms[i], i == 0 ? COL_AMBER : COL_TEXT);
+      setCell(t, r, 1, fmtNum(pc.corr[i], 2), COL_TEXT, ALIGN_NUM);
+      setCell(t, r, 2, fmtNum(pc.sim[i], 2), COL_TEXT, ALIGN_NUM);
+      setCell(t, r, 3, qaGroupName(pc.group[i]), qaGroupColor(pc.group[i]));
+      for (int j = 0; j < QA_PCA_COLS; ++j) {
+        if (j < pcs) setCell(t, r, 4 + j, fmtSigned(pc.load[i][j], 2), changeColor(pc.load[i][j]), ALIGN_NUM);
+        else setCell(t, r, 4 + j, NOT_AVAILABLE, COL_DIM, ALIGN_NUM);
+      }
+    }
+    QStringList ev;
+    for (int j = 0; j < qMin(QA_PCA_MAX_K, N); ++j)
+      ev << QString("PC%1 %2%").arg(j + 1).arg(fmtNum(pc.eig[j] / N * PCT_SCALE, 0));
+    QStringList closest;
+    for (int r = 1; r < N && r <= QA_PCA_CLOSEST; ++r)
+      closest << QString("%1 %2").arg(pc.syms[order[r]], fmtNum(pc.sim[order[r]], 2));
+    m_pcaInfo->setText(
+        QString("%1 stocks, %2 common days. Explained variance: %3 (k = %4 factors with "
+                "eigenvalue > 1). PC1 is the market factor; later PCs split sectors / "
+                "styles, GROUP = dominant one beyond PC1.\nMoves most like %5 "
+                "(cosine of the top-%4 loadings): %6.%7")
+            .arg(N)
+            .arg(pc.days)
+            .arg(ev.join(QA_MID_DOT))
+            .arg(pc.k)
+            .arg(pc.syms[0], closest.join(", "), dropped));
+    m_pcaP.status->setText(QString("%1 stocks  %2 days").arg(N).arg(pc.days));
+    setLabelColor(m_pcaP.status, COL_DIM);
+  }
+
+  Api *m_api;
+  QLineEdit *m_ticker = nullptr;
+  QComboBox *m_range = nullptr;
+  QLineEdit *m_peers = nullptr;
+  QLabel *m_status = nullptr;
+  Panel m_cycP, m_jmpP, m_itoP, m_pcaP;
+  QComboBox *m_profileBox = nullptr;
+  QComboBox *m_driftBox = nullptr;
+  QComboBox *m_volBox = nullptr;
+  QComboBox *m_coneBox = nullptr;
+  QComboBox *m_axesBox = nullptr;
+  QaSpectrumPlot *m_spec = nullptr;
+  QaBarsPlot *m_bars = nullptr;
+  QaShockPlot *m_shockPlot = nullptr;
+  QaConePlot *m_cone = nullptr;
+  QaScatterPlot *m_scatter = nullptr;
+  QLabel *m_cycInfo = nullptr;
+  QLabel *m_jmpInfo = nullptr;
+  QLabel *m_itoInfo = nullptr;
+  QLabel *m_pcaInfo = nullptr;
+  QTableWidget *m_shockTable = nullptr;
+  QTableWidget *m_itoTable = nullptr;
+  QTableWidget *m_pcaTable = nullptr;
+
+  QString m_sym;       // analysed ticker
+  QString m_lastMain;  // terminal ticker at the last activation
+  int m_seq = 0;
+  QaSeries m_daily, m_intraday;
+  QStringList m_peerOrder;
+  QHash<QString, QaSeries> m_peerData;
+  int m_peersLeft = 0;
+  bool m_dailyReady = false, m_intradayReady = false, m_haveDaily = false, m_havePca = false;
+  QVector<double> m_r;
+  QaSpectrum m_specData;
+  QString m_specText;
+  QaProfile m_hourProfile, m_dow, m_month, m_qmonth;
+  QaWavelet m_wave;
+  QVector<QaShock> m_jumps, m_waveShocks;
+  QaJumpModel m_jm;
+  QaGbm m_gbm;
+  QaPca m_pca;
 };
 #endif
 
@@ -3939,6 +6167,20 @@ private:
     QObject::connect(heatKey, &QShortcut::activated, this,
                      [this]() { m_heatmapBtn->toggle(); });
 #endif
+#ifdef QUANT_ANALYSIS
+    m_analyseBtn = new QPushButton(QA_BTN_TEXT);
+    m_analyseBtn->setCheckable(true);
+    m_analyseBtn->setToolTip(QString("Quant analysis of the ticker: cycles (Fourier), "
+                                     "shocks (wavelets / jumps), price ranges (It\xc3\xb4), "
+                                     "correlated stocks (PCA) (%1)")
+                                 .arg(QA_SHORTCUT));
+    QObject::connect(m_analyseBtn, &QPushButton::toggled, this,
+                     [this](bool on) { showAnalysis(on); });
+    h->addWidget(m_analyseBtn);
+    QShortcut *analyseKey = new QShortcut(QKeySequence(QA_SHORTCUT), this);
+    QObject::connect(analyseKey, &QShortcut::activated, this,
+                     [this]() { m_analyseBtn->toggle(); });
+#endif
 
 #ifdef LIGHT_THEME
     m_themeBtn = new QPushButton(THEME_BTN_TEXT);
@@ -3989,15 +6231,45 @@ private:
     m_heatmap->onClusterChanged = [this]() { saveSettingsDebounced(); };
 #endif
     m_heatStack->addWidget(m_heatmap);
+#ifdef QUANT_ANALYSIS
+    m_analysis = new AnalysisPage(&m_api);
+    m_analysis->setPeers(m_qaSavedPeers);
+    m_analysis->setRangeKey(m_qaSavedRange);
+    m_analysis->onSettingsChanged = [this]() { saveSettingsDebounced(); };
+    m_analysis->onOpen = [this](const QString &sym) {
+      m_analyseBtn->setChecked(false);
+#ifdef EXTRA_DATA_PANELS
+      m_workspace->setCurrentIndex(0);  // DENSE shows the loaded security
+#endif
+      loadSymbol(sym);
+    };
+    m_heatStack->addWidget(m_analysis);
+#endif
     return m_heatStack;
   }
 
   void showHeatmap(bool on) {
     if (!m_heatStack) return;
+#ifdef QUANT_ANALYSIS
+    // One page at a time: the heatmap replaces the analysis.
+    if (on && m_analyseBtn && m_analyseBtn->isChecked()) m_analyseBtn->setChecked(false);
+#endif
     m_heatStack->setCurrentWidget(on ? static_cast<QWidget *>(m_heatmap)
                                      : m_heatStack->widget(0));
     if (on) m_heatmap->activate();
     else m_heatmap->deactivate();
+  }
+#endif
+#ifdef QUANT_ANALYSIS
+  void showAnalysis(bool on) {
+    if (!m_heatStack || !m_analysis) return;
+    if (on) {
+      if (m_heatmapBtn->isChecked()) m_heatmapBtn->setChecked(false);
+      m_heatStack->setCurrentWidget(m_analysis);
+      m_analysis->activate(m_symbol);
+    } else if (m_heatStack->currentWidget() == m_analysis) {
+      m_heatStack->setCurrentWidget(m_heatStack->widget(0));
+    }
   }
 #endif
 
@@ -4299,6 +6571,10 @@ private:
 #ifdef EXTRA_DATA_PANELS
     symbolTabsChanged();
 #endif
+#ifdef QUANT_ANALYSIS
+    // Command-line tickers go to the analysis while it is shown.
+    if (m_analysis && m_analyseBtn->isChecked()) m_analysis->activate(m_symbol);
+#endif
     saveSettingsDebounced();
   }
 
@@ -4363,6 +6639,9 @@ private:
     m_anDist->update();
 #ifdef HEATMAP
     if (m_heatmap) m_heatmap->themeChanged();
+#endif
+#ifdef QUANT_ANALYSIS
+    if (m_analysis) m_analysis->themeChanged();
 #endif
     refreshAll();
     saveSettingsDebounced();
@@ -7298,12 +9577,20 @@ private:
                        .arg(total);
     if (paused) text += "  PAUSED";
     m_uniBar->setFormat(text);
+#ifdef WHITE_TEXT_ON_RED_GREEN
+    // done: the green chunk fills the whole bar, so the text sits on it
+    const QColor chunk =
+        paused ? COL_WARN : (done ? fillFor(COL_UP) : COL_AMBER);
+    const QColor barText = done ? textOn(chunk, COL_TEXT) : COL_TEXT;
+#else
     const QColor chunk = paused ? COL_WARN : (done ? COL_UP : COL_AMBER);
+    const QColor barText = COL_TEXT;
+#endif
     m_uniBar->setStyleSheet(
         QString("QProgressBar { border: 1px solid %1; background-color: %2;"
                 " color: %3; text-align: center; }"
                 "QProgressBar::chunk { background-color: %4; }")
-            .arg(COL_GRID.name(), COL_INPUT.name(), COL_TEXT.name(),
+            .arg(COL_GRID.name(), COL_INPUT.name(), barText.name(),
                  chunk.name()));
 
     QStringList tip;
@@ -7373,6 +9660,12 @@ private:
 #ifdef HEATMAP_CLUSTERS
     if (m_heatmap) o[SETTINGS_HEATMAP_CLUSTER_KEY] = m_heatmap->clusterKey();
 #endif
+#ifdef QUANT_ANALYSIS
+    if (m_analysis) {
+      o[SETTINGS_QA_PEERS_KEY] = m_analysis->peers();
+      o[SETTINGS_QA_RANGE_KEY] = m_analysis->rangeKey();
+    }
+#endif
     o["geometry"] = QString::fromLatin1(saveGeometry().toBase64());
 
     const QString fn = settingsPath();
@@ -7414,6 +9707,10 @@ private:
 #endif
 #ifdef HEATMAP_CLUSTERS
     m_hmSavedCluster = jstr(o, SETTINGS_HEATMAP_CLUSTER_KEY);
+#endif
+#ifdef QUANT_ANALYSIS
+    m_qaSavedPeers = jstr(o, SETTINGS_QA_PEERS_KEY);
+    m_qaSavedRange = jstr(o, SETTINGS_QA_RANGE_KEY);
 #endif
     m_savedGeometry =
         QByteArray::fromBase64(jstr(o, "geometry").toLatin1());
@@ -7608,6 +9905,12 @@ private:
 #endif
 #ifdef HEATMAP_CLUSTERS
   QString m_hmSavedCluster;  // settings key of the heatmap cluster
+#endif
+#ifdef QUANT_ANALYSIS
+  AnalysisPage *m_analysis = nullptr;
+  QPushButton *m_analyseBtn = nullptr;
+  QString m_qaSavedPeers;  // settings: PCA peer list
+  QString m_qaSavedRange;  // settings: analysis lookback
 #endif
 };
 
